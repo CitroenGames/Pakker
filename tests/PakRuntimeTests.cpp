@@ -3057,8 +3057,190 @@ static void PakSpanMoveAndLifetimeTests()
 }
 
 
+// Exercise policy boundaries and metadata validation with small real archives.
+// No huge allocation is needed to prove that a huge decoded declaration fails.
+static void ReaderAllocationBudgetsAndMetadataIntegrity()
+{
+    const fs::path root = TestRoot();
+    const fs::path original = root / "budgets.pak";
+    Pakker writer;
+    const std::map<std::string, std::vector<uint8_t>> files{{"folder/file.bin", Bytes("data")}};
+    assert(writer.CreatePak(original.string(), files, PakOptions{}));
+    PakInternal::PakHeader header;
+    PakInternal::PakEntryRecord record;
+    {
+        std::ifstream stream(original, std::ios::binary);
+        assert(PakInternal::ReadPakHeader(stream, header));
+        stream.seekg(static_cast<std::streamoff>(header.fileTableOffset));
+        stream.read(reinterpret_cast<char*>(&record), sizeof(record));
+        assert(stream);
+    }
+    const uint64_t metadata = sizeof(record) + sizeof(PakFileInfo) +
+        header.nameBlobSize + 16 * sizeof(PakInternal::LookupSlot);
+    PakReader reader;
+    PakOpenOptions options;
+    options.maxEntries = 1;
+    options.maxMetadataBytes = metadata;
+    options.maxEntryDecodedBytes = 4;
+    assert(reader.Open(original.string(), options));
+    std::vector<uint8_t> output;
+    assert(reader.Load(reader.Find("folder/file.bin"), output) == PakStatus::Ok);
+    assert(output == Bytes("data"));
+    options.maxMetadataBytes = metadata - 1;
+    assert(!reader.Open(original.string(), options));
+    assert(!reader.IsOpen());
+    options.maxMetadataBytes = metadata;
+    options.maxEntries = 0;
+    assert(!reader.Open(original.string(), options));
+    options.maxEntries = 1;
+    options.maxEntryDecodedBytes = 3;
+    assert(!reader.Open(original.string(), options));
+    options.maxEntryDecodedBytes = 4;
+    options.loadNames = false;
+    options.maxMetadataBytes = metadata - 1;
+    assert(!reader.Open(original.string(), options)); // transient names charged
+    options.maxMetadataBytes = metadata;
+    assert(reader.Open(original.string(), options));
+    assert(reader.ListFiles().empty());
+    assert(reader.Load(reader.FindByHash(PakPathHash("folder/file.bin")), output) == PakStatus::Ok);
+    const size_t capacity = output.capacity();
+    assert(reader.Load(PakFileHandle{UINT32_MAX - 1}, output) == PakStatus::InvalidHandle);
+    assert(output.empty() && output.capacity() == capacity);
+
+    const auto corruptRecord = [&](PakInternal::PakEntryRecord bad, const char* name) {
+        const fs::path path = root / name;
+        fs::copy_file(original, path, fs::copy_options::overwrite_existing);
+        std::fstream stream(path, std::ios::binary | std::ios::in | std::ios::out);
+        stream.seekp(static_cast<std::streamoff>(header.fileTableOffset));
+        stream.write(reinterpret_cast<const char*>(&bad), sizeof(bad));
+        assert(stream);
+        stream.close();
+        for (bool loadNames : {false, true}) {
+            PakOpenOptions strict;
+            strict.loadNames = loadNames;
+            assert(!reader.Open(path.string(), strict));
+            assert(!reader.IsOpen());
+        }
+    };
+    auto bad = record;
+    bad.pathHash ^= 1;
+    corruptRecord(bad, "bad_hash.pak");
+    bad = record; bad.flags = 0x80;
+    corruptRecord(bad, "bad_flags.pak");
+    bad = record; bad.flags = 3;
+    corruptRecord(bad, "two_codecs.pak");
+    bad = record; bad.flags = PakInternal::PAK_FLAG_CHUNKED;
+    corruptRecord(bad, "chunk_without_codec.pak");
+    bad = record; bad.chunkSizeLog2 = 12;
+    corruptRecord(bad, "unchunked_log.pak");
+    bad = record; bad.offset = 0;
+    corruptRecord(bad, "header_overlap.pak");
+    bad = record; bad.offset = header.fileTableOffset;
+    corruptRecord(bad, "table_overlap.pak");
+    bad = record; bad.offset = header.nameBlobOffset;
+    corruptRecord(bad, "name_overlap.pak");
+    bad = record; bad.flags = PakInternal::PAK_FLAG_ZSTD_COMPRESSED;
+    bad.originalSize = UINT64_MAX;
+    corruptRecord(bad, "huge_decoded.pak");
+
+    const fs::path badName = root / "noncanonical.pak";
+    fs::copy_file(original, badName);
+    {
+        std::fstream stream(badName, std::ios::binary | std::ios::in | std::ios::out);
+        stream.seekp(static_cast<std::streamoff>(header.nameBlobOffset));
+        stream.put('/');
+    }
+    assert(!reader.Open(badName.string(), options));
+
+    // Deduplication must include policy; a successful lax mount cannot cause
+    // a subsequently rejected strict mount to return success.
+    PakMount mount;
+    assert(mount.Mount(original.string()));
+    options.maxEntries = 0;
+    assert(!mount.Mount(original.string(), options));
+    const fs::path empty = root / "zero_budget.pak";
+    assert(writer.CreatePak(empty.string(), {}, PakOptions{}));
+    options.maxMetadataBytes = 0;
+    options.maxEntryDecodedBytes = 0;
+    assert(reader.Open(empty.string(), options));
+    assert(reader.GetFileCount() == 0);
+}
+
+
+// All filesystem strings supplied to the library are UTF-8. Exercise both
+// BMP and supplementary-plane characters without relying on source encoding.
+// The same test runs under the PAK_NO_MMAP configuration to cover stream I/O.
+static void Utf8FilesystemPathsRoundTrip()
+{
+    const fs::path root = TestRoot() / fs::path(u8"\u6d77\u5cb8 \U0001f980");
+    fs::create_directories(root);
+    const fs::path archive = root / fs::path(u8"\u7d20\u6750.pak");
+    const std::string archiveUtf8 = PakPlatform::PathToUtf8(archive);
+    const std::string entry = PakPlatform::GenericPathToUtf8(fs::path(u8"\u753b\u50cf/\u5e3d\u5b50.bin"));
+    const std::vector<uint8_t> payload(8192, 17);
+    PakOptions options;
+    options.compression = PakCompression::LZ4;
+    Pakker writer;
+    assert(writer.CreatePak(archiveUtf8, {{entry, payload}}, options));
+    assert(writer.ValidatePak(archiveUtf8, true));
+#ifndef PAK_NO_MMAP
+    auto mapped = PakPlatform::MapFileReadOnly(archiveUtf8.c_str());
+    assert(mapped.data && mapped.size != 0);
+    PakPlatform::UnmapFile(mapped);
+#endif
+    assert(writer.ReadFileFromPak(archiveUtf8, entry) == payload);
+
+    PakCacheOptions cache;
+    cache.memoryCacheEnabled = false;
+    cache.persistentCacheDirectory = PakPlatform::PathToUtf8(root / fs::path(u8"\u7f13\u5b58"));
+    auto reader = std::make_shared<PakReader>();
+    reader->SetCacheOptions(cache);
+    assert(reader->Open(archiveUtf8));
+    assert(reader->ReadFile(entry) == payload);
+    assert(reader->GetCacheStats().persistentStores == 1);
+    reader->Close();
+    assert(reader->Open(archiveUtf8));
+    assert(reader->ReadFile(entry) == payload);
+    assert(reader->GetCacheStats().persistentHits == 1);
+    assert(reader->ClearPersistentCache());
+
+    PakMount mount;
+    assert(mount.Mount(archiveUtf8));
+    const auto alias = archive.parent_path() / "." / archive.filename();
+    assert(mount.Mount(PakPlatform::PathToUtf8(alias)));
+    assert(mount.LayerCount() == 1 && mount.LayerRefCount(0) == 2);
+    assert(mount.ReadFile(entry) == payload);
+    PakOpenOptions strict;
+    strict.maxEntries = 0;
+    assert(!mount.Mount(archiveUtf8, strict));
+    assert(mount.LayerCount() == 1 && mount.LayerRefCount(0) == 2);
+    assert(mount.Unmount(PakPlatform::PathToUtf8(alias)));
+    assert(mount.Unmount(archiveUtf8));
+
+    const fs::path loose = root / fs::path(u8"\u6563\u6587\u4ef6");
+    const fs::path looseFile = loose / PakPlatform::PathFromUtf8(entry);
+    fs::create_directories(looseFile.parent_path());
+    { std::ofstream stream(looseFile, std::ios::binary); stream << "loose-override"; }
+    PakLooseOverlay overlay(reader, PakPlatform::PathToUtf8(loose));
+    std::vector<uint8_t> loaded;
+    assert(overlay.Load(entry, loaded) == PakStatus::Ok);
+    assert(loaded == Bytes("loose-override"));
+    assert(!overlay.FileExists("../outside.bin"));
+
+    const fs::path extracted = root / fs::path(u8"\u89e3\u538b");
+    assert(writer.ExtractPak(archiveUtf8, PakPlatform::PathToUtf8(extracted)));
+    const fs::path extractedEntry = extracted / PakPlatform::PathFromUtf8(entry);
+    assert(fs::file_size(extractedEntry) == payload.size());
+    const fs::path rebuilt = root / fs::path(u8"\u91cd\u5efa.pak");
+    assert(writer.CreatePakFromFolder(PakPlatform::PathToUtf8(rebuilt), PakPlatform::PathToUtf8(extracted), options));
+    assert(writer.ReadFileFromPak(PakPlatform::PathToUtf8(rebuilt), entry) == payload);
+    assert(writer.ListFiles(PakPlatform::PathToUtf8(rebuilt)) == std::vector<std::string>{entry});
+}
+
 int main()
 {
+    Utf8FilesystemPathsRoundTrip();
+    ReaderAllocationBudgetsAndMetadataIntegrity();
     RuntimeHandleApi();
     ExtensionDoesNotBlockCompression();
     OldVersionRejected();

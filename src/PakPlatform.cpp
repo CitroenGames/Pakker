@@ -1,6 +1,7 @@
 #include "PakPlatform.h"
 
 #include <cstdlib>
+#include <iterator>
 #include <vector>
 
 #ifdef _WIN32
@@ -30,6 +31,23 @@
 
 namespace PakPlatform {
 
+std::filesystem::path PathFromUtf8(std::string_view path)
+{
+    return std::filesystem::u8path(path.begin(), path.end());
+}
+
+std::string PathToUtf8(const std::filesystem::path& path)
+{
+    const auto bytes = path.u8string();
+    return std::string(reinterpret_cast<const char*>(bytes.data()), bytes.size());
+}
+
+std::string GenericPathToUtf8(const std::filesystem::path& path)
+{
+    const auto bytes = path.generic_u8string();
+    return std::string(reinterpret_cast<const char*>(bytes.data()), bytes.size());
+}
+
 #ifndef PAK_NO_MMAP
 
 #ifdef _WIN32
@@ -38,7 +56,11 @@ MappedFile MapFileReadOnly(const char* path)
 {
     MappedFile mf{};
 
-    HANDLE hFile = CreateFileA(path, GENERIC_READ, FILE_SHARE_READ,
+    if (!path) return mf;
+    std::filesystem::path nativePath;
+    try { nativePath = PathFromUtf8(path); }
+    catch (const std::filesystem::filesystem_error&) { return mf; }
+    HANDLE hFile = CreateFileW(nativePath.c_str(), GENERIC_READ, FILE_SHARE_READ,
                                nullptr, OPEN_EXISTING,
                                FILE_ATTRIBUTE_NORMAL | FILE_FLAG_RANDOM_ACCESS,
                                nullptr);
@@ -50,7 +72,7 @@ MappedFile MapFileReadOnly(const char* path)
         return mf;
     }
 
-    HANDLE hMapping = CreateFileMappingA(hFile, nullptr, PAGE_READONLY, 0, 0, nullptr);
+    HANDLE hMapping = CreateFileMappingW(hFile, nullptr, PAGE_READONLY, 0, 0, nullptr);
     if (!hMapping) {
         CloseHandle(hFile);
         return mf;
@@ -252,10 +274,10 @@ std::string GetDefaultCacheDirectory()
 #if defined(__EMSCRIPTEN__) || defined(__ANDROID__)
     return {};
 #elif defined(_WIN32)
-    char buffer[32768];
-    DWORD length = GetEnvironmentVariableA("LOCALAPPDATA", buffer, static_cast<DWORD>(sizeof(buffer)));
-    if (length == 0 || length >= sizeof(buffer)) return {};
-    return std::string(buffer, length) + "\\Pakker\\Cache";
+    wchar_t buffer[32768];
+    DWORD length = GetEnvironmentVariableW(L"LOCALAPPDATA", buffer, static_cast<DWORD>(std::size(buffer)));
+    if (length == 0 || length >= std::size(buffer)) return {};
+    return PathToUtf8(std::filesystem::path(std::wstring(buffer, length)) / L"Pakker" / L"Cache");
 #elif defined(__APPLE__)
     const char* home = std::getenv("HOME");
     if (!home || !*home) return {};

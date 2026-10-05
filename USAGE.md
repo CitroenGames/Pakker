@@ -5,6 +5,20 @@ streaming and caching, integrating Pakker with an engine, and the complete
 public API. For the project overview and current benchmark results, see the
 [README](README.MD).
 
+## Filesystem path encoding
+
+All public string filesystem paths are UTF-8 on every platform: archive paths,
+source and extraction directories, loose-overlay directories, and persistent
+cache directories. On Windows, Pakker converts UTF-8 to native wide paths for
+both memory mapping and stream I/O; it does not interpret these bytes using the
+current ANSI code page. Existing ASCII callers need no changes.
+
+When starting from a `std::filesystem::path`, pass the bytes from `u8string()`
+(C++20 returns `std::u8string`) rather than `string()` on Windows. Archive entry
+names created from folder traversal also retain UTF-8 bytes. Path separator
+normalization and case-sensitive archive lookup retain their existing behavior;
+this does not introduce Unicode normalization or case folding of entry names.
+
 ## Requirements
 
 - C++20 compatible compiler
@@ -401,11 +415,11 @@ whose entries do not all have distinct path hashes, so a collision cannot be
 introduced silently at build time.
 
 Once every lookup goes through hashes, the name blob is dead weight in a
-shipping build. `PakOpenOptions::loadNames = false` leaves it on disk:
+shipping build. `PakOpenOptions::loadNames = false` discards it after validation:
 
 ```cpp
 PakOpenOptions options;
-options.loadNames = false;  // ~50 bytes/entry saved, much faster Open()
+options.loadNames = false;  // ~50 bytes/entry saved after Open()
 reader.Open("assets.pak", options);
 ```
 
@@ -527,7 +541,25 @@ read from disk has no mapping to back that contract.
 | Field | Type | Default | Description |
 |-------|------|---------|-------------|
 | `verifyOnRead` | `bool` | `false` | Re-hash on-disk bytes on every `Read()`/`Load()` and fail closed with `PakStatus::HashMismatch` on a mismatch. Costs real throughput (forces a full read+hash pass even on the mmap path); prefer `VerifyEntry()` for off-hot-path verification |
-| `loadNames` | `bool` | `true` | Read the archive's name blob into memory. Turning it off saves roughly 50 bytes per entry and makes `Open()` markedly faster, at the cost of `PakFileInfo::filename`, `ListFiles()`, and name-based collision confirmation |
+| `loadNames` | `bool` | `true` | Retain the archive's name blob. Turning it off saves roughly 50 bytes per entry after `Open()`, at the cost of `PakFileInfo::filename`, `ListFiles()`, and name-based collision confirmation. Canonical names and their hashes are still validated during opening |
+| `maxEntries` | `uint64_t` | `8000000` | Maximum table entries accepted before allocation; the format ceiling also applies |
+| `maxMetadataBytes` | `uint64_t` | `UINT64_MAX` | Maximum charged metadata element storage: records, runtime info, full name blob, and actual power-of-two lookup slots |
+| `maxEntryDecodedBytes` | `uint64_t` | `UINT64_MAX` | Maximum declared decoded bytes per entry; opening rejects excess sizes and `Load()` checks before resizing |
+
+All budgets treat zero as a real limit. Empty archives fit zero entries and zero
+metadata bytes. Metadata charging sums `count * sizeof(PakEntryRecord)`,
+`count * sizeof(PakFileInfo)`, `nameBlobSize`, and
+`lookupSlotCount * sizeof(PakInternal::LookupSlot)`; lookup slots round up to a
+power of two at a maximum 70% load, with a minimum of 16 for nonempty archives.
+The complete transient name blob is charged even with `loadNames=false`.
+Checked subtraction rejects an exceeded budget without integer overflow before
+any archive-sized vector is allocated. Container maximum sizes are checked too.
+This is an element-storage policy, not an RSS limit: allocator bookkeeping,
+snapshot/path objects, mmap residency, payload/codec buffers and decoded caches
+are outside this budget. Configure cache budgets separately. Allocation failures
+return `false` from `Open()` and an error status with empty output from `Load()`.
+Mount deduplication includes all three caps so a stricter policy cannot reuse a
+reader opened under looser limits.
 
 ### PakCacheOptions
 

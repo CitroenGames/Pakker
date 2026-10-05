@@ -1,6 +1,7 @@
 #include "Pak.h"
 #include "PakInternal.h"
 #include "PakCompression.h"
+#include "PakPlatform.h"
 #include <filesystem>
 #include <algorithm>
 #include <atomic>
@@ -200,7 +201,7 @@ Pakker::Pakker(const std::string& encryptionKey)
 
 bool Pakker::WriteFile(const std::string& filename, const std::vector<uint8_t>& buffer) const
 {
-    std::ofstream fileStream(filename, std::ios::binary);
+    std::ofstream fileStream(PakPlatform::PathFromUtf8(filename), std::ios::binary);
     if (!fileStream) {
         Log(PakLogLevel::Error, "WriteFile: Unable to create file: " + filename);
         return false;
@@ -264,7 +265,7 @@ bool Pakker::CreatePak(const std::string& pakFilename,
         }
     }
 
-    std::ofstream pakStream(pakFilename, std::ios::binary);
+    std::ofstream pakStream(PakPlatform::PathFromUtf8(pakFilename), std::ios::binary);
     if (!pakStream) {
         Log(PakLogLevel::Error, "CreatePak: Unable to create pak file: " + pakFilename);
         return false;
@@ -365,7 +366,7 @@ bool Pakker::CreatePak(const std::string& pakFilename,
 
 bool Pakker::ExtractPak(const std::string& pakFilename, const std::string& outputDir) const
 {
-    std::ifstream pakStream(pakFilename, std::ios::binary);
+    std::ifstream pakStream(PakPlatform::PathFromUtf8(pakFilename), std::ios::binary);
     if (!pakStream) {
         Log(PakLogLevel::Error, "ExtractPak: Unable to open pak file: " + pakFilename);
         return false;
@@ -415,17 +416,17 @@ bool Pakker::ExtractPak(const std::string& pakFilename, const std::string& outpu
             fileData = std::move(decompressed);
         }
 
-        std::string outputPath = (fs::path(outputDir) / entry.filename).string();
-        fs::path sanitizedOutputPath = fs::weakly_canonical(fs::path(outputPath));
-        fs::path sanitizedOutputDir = fs::weakly_canonical(fs::path(outputDir));
+        std::string outputPath = PakPlatform::PathToUtf8(PakPlatform::PathFromUtf8(outputDir) / PakPlatform::PathFromUtf8(entry.filename));
+        fs::path sanitizedOutputPath = fs::weakly_canonical(PakPlatform::PathFromUtf8(outputPath));
+        fs::path sanitizedOutputDir = fs::weakly_canonical(PakPlatform::PathFromUtf8(outputDir));
         auto rel = fs::relative(sanitizedOutputPath, sanitizedOutputDir);
-        std::string relStr = rel.string();
+        std::string relStr = PakPlatform::PathToUtf8(rel);
         if (relStr.empty() || relStr.starts_with("..")) {
             Log(PakLogLevel::Error, "ExtractPak: Detected path traversal: " + entry.filename);
             return false;
         }
 
-        fs::create_directories(fs::path(outputPath).parent_path());
+        fs::create_directories(PakPlatform::PathFromUtf8(outputPath).parent_path());
         if (!WriteFile(outputPath, fileData)) return false;
     }
 
@@ -435,7 +436,7 @@ bool Pakker::ExtractPak(const std::string& pakFilename, const std::string& outpu
 
 bool Pakker::ListPak(const std::string& pakFilename) const
 {
-    std::ifstream pakStream(pakFilename, std::ios::binary);
+    std::ifstream pakStream(PakPlatform::PathFromUtf8(pakFilename), std::ios::binary);
     if (!pakStream) {
         Log(PakLogLevel::Error, "ListPak: Unable to open pak file: " + pakFilename);
         return false;
@@ -466,7 +467,7 @@ bool Pakker::ListPak(const std::string& pakFilename) const
 
 std::vector<std::string> Pakker::ListFiles(const std::string& pakFilename) const
 {
-    std::ifstream pakStream(pakFilename, std::ios::binary);
+    std::ifstream pakStream(PakPlatform::PathFromUtf8(pakFilename), std::ios::binary);
     if (!pakStream) {
         Log(PakLogLevel::Error, "ListFiles: Unable to open pak file: " + pakFilename);
         return {};
@@ -508,7 +509,7 @@ std::vector<std::string> Pakker::ListFilesWithPrefix(const std::string& pakFilen
 std::vector<uint8_t> Pakker::ReadFileFromPak(const std::string& pakFilename,
                                               const std::string& filename) const
 {
-    std::ifstream pakStream(pakFilename, std::ios::binary);
+    std::ifstream pakStream(PakPlatform::PathFromUtf8(pakFilename), std::ios::binary);
     if (!pakStream) {
         Log(PakLogLevel::Error, "ReadFileFromPak: Unable to open pak file: " + pakFilename);
         return {};
@@ -579,7 +580,7 @@ bool Pakker::AddFileToPak(const std::string& pakFilename,
         return false;
     }
 
-    std::fstream pakStream(pakFilename, std::ios::in | std::ios::out | std::ios::binary);
+    std::fstream pakStream(PakPlatform::PathFromUtf8(pakFilename), std::ios::in | std::ios::out | std::ios::binary);
     if (!pakStream) {
         Log(PakLogLevel::Error, "AddFileToPak: Unable to open pak file: " + pakFilename);
         return false;
@@ -680,7 +681,7 @@ bool Pakker::AddFileToPak(const std::string& pakFilename,
     uint64_t finalSize = SafeStreamPos(pakStream, pakStream.tellp());
     pakStream.close();
     try {
-        fs::resize_file(pakFilename, finalSize);
+        fs::resize_file(PakPlatform::PathFromUtf8(pakFilename), finalSize);
     } catch (const fs::filesystem_error&) {
         // Non-fatal: file is functionally correct, just may have trailing bytes
     }
@@ -714,9 +715,9 @@ bool Pakker::CreatePakFromFolder(const std::string& pakFilename,
 
     std::vector<SourceFile> filePaths;
     try {
-        for (const auto& entry : fs::recursive_directory_iterator(folderPath)) {
+        for (const auto& entry : fs::recursive_directory_iterator(PakPlatform::PathFromUtf8(folderPath))) {
             if (fs::is_regular_file(entry.path())) {
-                std::string relativePath = fs::relative(entry.path(), folderPath).string();
+                std::string relativePath = PakPlatform::GenericPathToUtf8(fs::relative(entry.path(), PakPlatform::PathFromUtf8(folderPath)));
                 relativePath = NormalizePathSeparators(relativePath);
                 if (!IsValidFilename(relativePath)) {
                     Log(PakLogLevel::Warning, "CreatePakFromFolder: Skipping invalid filename: " + relativePath);
@@ -751,7 +752,7 @@ bool Pakker::CreatePakFromFolder(const std::string& pakFilename,
         return false;
     }
 
-    std::ofstream pakStream(pakFilename, std::ios::binary);
+    std::ofstream pakStream(PakPlatform::PathFromUtf8(pakFilename), std::ios::binary);
     if (!pakStream) {
         Log(PakLogLevel::Error, "CreatePakFromFolder: Unable to create pak file: " + pakFilename);
         return false;
@@ -799,13 +800,13 @@ bool Pakker::CreatePakFromFolder(const std::string& pakFilename,
             std::ifstream file(diskPath, std::ios::binary | std::ios::ate);
             if (!file) {
                 Log(PakLogLevel::Warning,
-                    "CreatePakFromFolder: Failed to open file: " + diskPath.string());
+                    "CreatePakFromFolder: Failed to open file: " + PakPlatform::PathToUtf8(diskPath));
                 return;
             }
             const auto fileSize = file.tellg();
             if (fileSize == std::streampos(-1)) {
                 Log(PakLogLevel::Warning,
-                    "CreatePakFromFolder: Failed to get file size: " + diskPath.string());
+                    "CreatePakFromFolder: Failed to get file size: " + PakPlatform::PathToUtf8(diskPath));
                 return;
             }
             file.seekg(0, std::ios::beg);
@@ -817,7 +818,7 @@ bool Pakker::CreatePakFromFolder(const std::string& pakFilename,
                 file.read(reinterpret_cast<char*>(result.storage.data()), fileSize);
                 if (!file) {
                     Log(PakLogLevel::Warning,
-                        "CreatePakFromFolder: Failed to read file: " + diskPath.string());
+                        "CreatePakFromFolder: Failed to read file: " + PakPlatform::PathToUtf8(diskPath));
                     result.storage.clear();
                     return;
                 }
@@ -887,7 +888,7 @@ bool Pakker::CreatePakFromFolder(const std::string& pakFilename,
 
 uint32_t Pakker::GetFileCount(const std::string& pakFilename) const
 {
-    std::ifstream pakStream(pakFilename, std::ios::binary);
+    std::ifstream pakStream(PakPlatform::PathFromUtf8(pakFilename), std::ios::binary);
     if (!pakStream) return 0;
     PakHeader header;
     if (!ReadPakHeader(pakStream, header)) return 0;
@@ -905,7 +906,7 @@ Pakker::FileInfo Pakker::GetFileInfo(const std::string& pakFilename,
     FileInfo info{};
     info.found = false;
 
-    std::ifstream pakStream(pakFilename, std::ios::binary);
+    std::ifstream pakStream(PakPlatform::PathFromUtf8(pakFilename), std::ios::binary);
     if (!pakStream) return info;
 
     PakHeader header;
@@ -938,13 +939,13 @@ bool Pakker::ExtractSingleFile(const std::string& pakFilename,
         return false;
     }
     std::vector<uint8_t> fileData = ReadFileFromPak(pakFilename, filename);
-    fs::create_directories(fs::path(outputPath).parent_path());
+    fs::create_directories(PakPlatform::PathFromUtf8(outputPath).parent_path());
     return WriteFile(outputPath, fileData);
 }
 
 bool Pakker::ValidatePak(const std::string& pakFilename, bool deepVerify) const
 {
-    std::ifstream pakStream(pakFilename, std::ios::binary);
+    std::ifstream pakStream(PakPlatform::PathFromUtf8(pakFilename), std::ios::binary);
     if (!pakStream) {
         Log(PakLogLevel::Error, "ValidatePak: Unable to open pak file: " + pakFilename);
         return false;

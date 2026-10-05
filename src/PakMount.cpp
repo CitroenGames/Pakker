@@ -1,5 +1,6 @@
 #include "Pak.h"
 #include "PakInternal.h"
+#include "PakPlatform.h"
 #include <algorithm>
 #include <cctype>
 #include <filesystem>
@@ -38,13 +39,13 @@ std::string ArchiveIdentity(const std::string& filename, const PakOpenOptions& o
                             const std::string& encryptionKey)
 {
     std::error_code ec;
-    fs::path path = fs::weakly_canonical(fs::path(filename), ec);
+    fs::path path = fs::weakly_canonical(PakPlatform::PathFromUtf8(filename), ec);
     if (ec) {
         ec.clear();
-        path = fs::absolute(fs::path(filename), ec);
-        if (ec) path = fs::path(filename);
+        path = fs::absolute(PakPlatform::PathFromUtf8(filename), ec);
+        if (ec) path = PakPlatform::PathFromUtf8(filename);
     }
-    std::string identity = path.lexically_normal().generic_string();
+    std::string identity = PakPlatform::GenericPathToUtf8(path.lexically_normal());
 #ifdef _WIN32
     std::transform(identity.begin(), identity.end(), identity.begin(),
                    [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
@@ -54,6 +55,15 @@ std::string ArchiveIdentity(const std::string& filename, const PakOpenOptions& o
     identity.push_back('\0');
     identity.push_back(options.verifyOnRead ? '\1' : '\0');
     identity.push_back(options.loadNames ? '\1' : '\0');
+    // Limits are part of reader policy: a strict mount must never reuse a
+    // reader previously opened with looser allocation or decoded-size caps.
+    const auto appendLimit = [&identity](uint64_t value) {
+        for (unsigned shift = 0; shift < 64; shift += 8)
+            identity.push_back(static_cast<char>((value >> shift) & 0xff));
+    };
+    appendLimit(options.maxEntries);
+    appendLimit(options.maxMetadataBytes);
+    appendLimit(options.maxEntryDecodedBytes);
     return identity;
 }
 

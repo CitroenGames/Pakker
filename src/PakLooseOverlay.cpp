@@ -1,5 +1,6 @@
 #include "PakLooseOverlay.h"
 #include "PakInternal.h"
+#include "PakPlatform.h"
 #include <filesystem>
 #include <fstream>
 
@@ -17,24 +18,24 @@ std::string PakLooseOverlay::ResolveLooseFilePath(std::string_view filename) con
     std::string normalized = NormalizePathSeparators(std::string(filename));
     if (normalized.empty()) return {};
 
-    fs::path candidate = fs::path(looseDirectory_) / normalized;
+    fs::path candidate = PakPlatform::PathFromUtf8(looseDirectory_) / PakPlatform::PathFromUtf8(normalized);
 
     std::error_code ec;
     fs::path sanitizedCandidate = fs::weakly_canonical(candidate, ec);
     if (ec) return {};
-    fs::path sanitizedDir = fs::weakly_canonical(fs::path(looseDirectory_), ec);
+    fs::path sanitizedDir = fs::weakly_canonical(PakPlatform::PathFromUtf8(looseDirectory_), ec);
     if (ec) return {};
 
     fs::path rel = fs::relative(sanitizedCandidate, sanitizedDir, ec);
     if (ec) return {};
-    std::string relStr = rel.string();
+    std::string relStr = PakPlatform::PathToUtf8(rel);
     if (relStr.empty() || relStr.starts_with("..")) {
         Log(PakLogLevel::Error, "PakLooseOverlay: Detected path traversal: " + std::string(filename));
         return {};
     }
 
     if (!fs::is_regular_file(sanitizedCandidate, ec) || ec) return {};
-    return sanitizedCandidate.string();
+    return PakPlatform::PathToUtf8(sanitizedCandidate);
 }
 
 bool PakLooseOverlay::FileExists(std::string_view filename) const
@@ -56,7 +57,7 @@ PakStatus PakLooseOverlay::Read(std::string_view filename, std::span<uint8_t> de
         return reader_->Read(handle, destination, bytesWritten);
     }
 
-    std::ifstream file(loosePath, std::ios::binary | std::ios::ate);
+    std::ifstream file(PakPlatform::PathFromUtf8(loosePath), std::ios::binary | std::ios::ate);
     if (!file) {
         Log(PakLogLevel::Error, "PakLooseOverlay::Read: Unable to open loose file: " + loosePath);
         return PakStatus::IoError;
@@ -88,7 +89,7 @@ PakStatus PakLooseOverlay::Load(std::string_view filename, std::vector<uint8_t>&
         return reader_->Load(handle, outData);
     }
 
-    std::ifstream file(loosePath, std::ios::binary | std::ios::ate);
+    std::ifstream file(PakPlatform::PathFromUtf8(loosePath), std::ios::binary | std::ios::ate);
     if (!file) {
         Log(PakLogLevel::Error, "PakLooseOverlay::Load: Unable to open loose file: " + loosePath);
         return PakStatus::IoError;

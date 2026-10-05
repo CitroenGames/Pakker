@@ -6,6 +6,8 @@
 #include <algorithm>
 #include <limits>
 #include <cstring>
+#include <new>
+#include <stdexcept>
 
 namespace fs = std::filesystem;
 
@@ -158,192 +160,275 @@ bool PakReader::Open(const std::string& pakFilename, const PakOpenOptions& optio
     std::unique_lock lock(mutex_);
     CloseLocked();
 
-    pakFilename_ = pakFilename;
+    try {
+        pakFilename_ = pakFilename;
 
-    pakStream_.open(pakFilename, std::ios::binary);
-    if (!pakStream_) {
-        Log(PakLogLevel::Error, "PakReader::Open: Unable to open pak file: " + pakFilename);
-        return false;
-    }
-
-    if (!ReadPakHeader(pakStream_, header_)) {
-        pakStream_.close();
-        return false;
-    }
-    alignment_ = (header_.alignment > 0) ? header_.alignment : 1;
-
-    pakStream_.seekg(0, std::ios::end);
-    const uint64_t pakFileSize = SafeStreamPos(pakStream_, pakStream_.tellg());
-
-    uint64_t fingerprint = FNV_OFFSET_BASIS;
-    {
-        std::error_code ec;
-        fs::path absolutePath = fs::absolute(fs::path(pakFilename), ec);
-        std::string pathForHash = ec ? pakFilename : absolutePath.string();
-        HashString(fingerprint, pathForHash);
-        HashValue(fingerprint, pakFileSize);
-        HashValue(fingerprint, header_.numFiles);
-        HashValue(fingerprint, header_.fileTableOffset);
-        uint64_t modifiedTime = FileTimeFingerprint(pakFilename);
-        HashValue(fingerprint, modifiedTime);
-    }
-
-    if (header_.fileTableOffset > pakFileSize) {
-        Log(PakLogLevel::Error, "PakReader::Open: Invalid file table offset.");
-        pakStream_.close();
-        return false;
-    }
-
-    const uint32_t numFiles = header_.numFiles;
-    if (header_.nameBlobSize > pakFileSize ||
-        header_.nameBlobOffset > pakFileSize - header_.nameBlobSize) {
-        Log(PakLogLevel::Error, "PakReader::Open: Name blob outside archive bounds.");
-        pakStream_.close();
-        return false;
-    }
-    if (static_cast<uint64_t>(numFiles) * sizeof(PakEntryRecord) >
-            pakFileSize - header_.fileTableOffset) {
-        Log(PakLogLevel::Error, "PakReader::Open: Entry table outside archive bounds.");
-        pakStream_.close();
-        return false;
-    }
-
-    auto snapshot = std::make_shared<ReadSnapshot>();
-    snapshot->fileSize = pakFileSize;
-    snapshot->archiveFingerprint = fingerprint;
-    snapshot->verifyOnRead = options.verifyOnRead;
-
-    RuntimeTable& table = snapshot->table;
-    table.pakFilename = pakFilename_;
-    table.namesLoaded = options.loadNames;
-
-    // One bulk read for the records, one for the names. This is the whole
-    // reason the v7 table is fixed-size: no per-entry stream reads, no
-    // per-entry allocation, and the arrays below are the final runtime
-    // representation rather than an intermediate parse.
-    std::vector<PakEntryRecord> records(numFiles);
-    if (numFiles > 0) {
-        pakStream_.seekg(static_cast<std::streamoff>(header_.fileTableOffset), std::ios::beg);
+        pakStream_.open(PakPlatform::PathFromUtf8(pakFilename), std::ios::binary);
         if (!pakStream_) {
-            Log(PakLogLevel::Error, "PakReader::Open: Failed to seek to file table.");
-            pakStream_.close();
+            Log(PakLogLevel::Error, "PakReader::Open: Unable to open pak file: " + pakFilename);
             return false;
         }
-        pakStream_.read(reinterpret_cast<char*>(records.data()),
-                        static_cast<std::streamsize>(records.size() * sizeof(PakEntryRecord)));
-        if (!pakStream_) {
-            Log(PakLogLevel::Error, "PakReader::Open: Failed to read entry records.");
-            pakStream_.close();
-            return false;
-        }
-    }
 
-    if (options.loadNames && header_.nameBlobSize > 0) {
-        table.nameBlob.resize(static_cast<size_t>(header_.nameBlobSize));
-        pakStream_.seekg(static_cast<std::streamoff>(header_.nameBlobOffset), std::ios::beg);
-        if (!pakStream_) {
-            Log(PakLogLevel::Error, "PakReader::Open: Failed to seek to name blob.");
+        if (!ReadPakHeader(pakStream_, header_)) {
             pakStream_.close();
             return false;
         }
-        pakStream_.read(table.nameBlob.data(),
-                        static_cast<std::streamsize>(table.nameBlob.size()));
-        if (!pakStream_) {
-            Log(PakLogLevel::Error, "PakReader::Open: Failed to read name blob.");
-            pakStream_.close();
-            return false;
-        }
-    }
+        alignment_ = (header_.alignment > 0) ? header_.alignment : 1;
 
-    table.infos.resize(numFiles);
-    for (uint32_t i = 0; i < numFiles; ++i) {
-        const PakEntryRecord& record = records[i];
+        pakStream_.seekg(0, std::ios::end);
+        const uint64_t pakFileSize = SafeStreamPos(pakStream_, pakStream_.tellg());
 
-        const uint64_t diskSize = record.compressedSize > 0 ? record.compressedSize
-                                                            : record.originalSize;
-        if (record.offset > pakFileSize || diskSize > pakFileSize - record.offset) {
-            Log(PakLogLevel::Error, "PakReader::Open: Entry exceeds archive bounds.");
-            pakStream_.close();
-            return false;
+        uint64_t fingerprint = FNV_OFFSET_BASIS;
+        {
+            std::error_code ec;
+            fs::path absolutePath = fs::absolute(PakPlatform::PathFromUtf8(pakFilename), ec);
+            std::string pathForHash = ec ? pakFilename : PakPlatform::PathToUtf8(absolutePath);
+            HashString(fingerprint, pathForHash);
+            HashValue(fingerprint, pakFileSize);
+            HashValue(fingerprint, header_.numFiles);
+            HashValue(fingerprint, header_.fileTableOffset);
+            uint64_t modifiedTime = FileTimeFingerprint(PakPlatform::PathFromUtf8(pakFilename));
+            HashValue(fingerprint, modifiedTime);
         }
-        // Names are bounds-checked against the blob size from the header, so
-        // this holds whether or not the blob was actually loaded.
-        if (record.nameLength == 0 ||
-            record.nameOffset > header_.nameBlobSize ||
-            record.nameLength > header_.nameBlobSize - record.nameOffset) {
-            Log(PakLogLevel::Error, "PakReader::Open: Name range outside the name blob.");
+
+        if (header_.fileTableOffset > pakFileSize) {
+            Log(PakLogLevel::Error, "PakReader::Open: Invalid file table offset.");
             pakStream_.close();
             return false;
         }
 
-        PakFileInfo& info = table.infos[i];
-        info.originalSize = record.originalSize;
-        info.compressedSize = record.compressedSize;
-        info.offset = record.offset;
-        info.pathHash = record.pathHash;
-        info.contentHash = record.contentHash;
-        info.flags = record.flags;
-        info.compressed = PakInternal::IsCompressed(record.flags);
-        if (PakInternal::IsChunked(record.flags)) {
-            if (record.chunkSizeLog2 == 0 || record.chunkSizeLog2 > 31) {
-                Log(PakLogLevel::Error, "PakReader::Open: Invalid chunk size in entry record.");
+        const uint32_t numFiles = header_.numFiles;
+        if (header_.nameBlobSize > pakFileSize ||
+            header_.nameBlobOffset > pakFileSize - header_.nameBlobSize) {
+            Log(PakLogLevel::Error, "PakReader::Open: Name blob outside archive bounds.");
+            pakStream_.close();
+            return false;
+        }
+        if (static_cast<uint64_t>(numFiles) * sizeof(PakEntryRecord) >
+                pakFileSize - header_.fileTableOffset) {
+            Log(PakLogLevel::Error, "PakReader::Open: Entry table outside archive bounds.");
+            pakStream_.close();
+            return false;
+        }
+
+        // Bounds and budgets are established before any archive-sized container.
+        const uint64_t recordBytes = static_cast<uint64_t>(numFiles) * sizeof(PakEntryRecord);
+        const uint64_t tableEnd = header_.fileTableOffset + recordBytes;
+        const uint64_t namesEnd = header_.nameBlobOffset + header_.nameBlobSize;
+        const auto overlaps = [](uint64_t begin, uint64_t length,
+                                 uint64_t otherBegin, uint64_t otherEnd) {
+            return length != 0 && otherBegin < otherEnd &&
+                begin < otherEnd && otherBegin < begin + length;
+        };
+        if (header_.fileTableOffset < sizeof(PakHeader) ||
+            header_.nameBlobOffset < sizeof(PakHeader) ||
+            overlaps(header_.fileTableOffset, recordBytes, header_.nameBlobOffset, namesEnd) ||
+            (alignment_ & (alignment_ - 1)) != 0) {
+            Log(PakLogLevel::Error, "PakReader::Open: Invalid metadata layout or alignment.");
+            pakStream_.close();
+            return false;
+        }
+        uint64_t slotCount = numFiles == 0 ? 0 : 16;
+        const uint64_t requiredSlots = (static_cast<uint64_t>(numFiles) * 10 + 6) / 7;
+        while (slotCount != 0 && slotCount < requiredSlots) slotCount <<= 1;
+        uint64_t metadataRemaining = options.maxMetadataBytes;
+        const auto charge = [&metadataRemaining](uint64_t bytes) {
+            if (bytes > metadataRemaining) return false;
+            metadataRemaining -= bytes;
+            return true;
+        };
+        if (numFiles > options.maxEntries ||
+            !charge(recordBytes) ||
+            !charge(static_cast<uint64_t>(numFiles) * sizeof(PakFileInfo)) ||
+            !charge(header_.nameBlobSize) ||
+            !charge(slotCount * sizeof(LookupSlot)) ||
+            numFiles > std::vector<PakEntryRecord>{}.max_size() ||
+            numFiles > std::vector<PakFileInfo>{}.max_size() ||
+            slotCount > std::vector<LookupSlot>{}.max_size() ||
+            header_.nameBlobSize > std::vector<char>{}.max_size() ||
+            recordBytes > static_cast<uint64_t>((std::numeric_limits<std::streamsize>::max)()) ||
+            header_.nameBlobSize > static_cast<uint64_t>((std::numeric_limits<std::streamsize>::max)()) ||
+            pakFileSize > static_cast<uint64_t>((std::numeric_limits<std::streamoff>::max)())) {
+            Log(PakLogLevel::Error, "PakReader::Open: Archive exceeds metadata or entry budget.");
+            pakStream_.close();
+            return false;
+        }
+
+        auto snapshot = std::make_shared<ReadSnapshot>();
+        snapshot->fileSize = pakFileSize;
+        snapshot->archiveFingerprint = fingerprint;
+        snapshot->verifyOnRead = options.verifyOnRead;
+        snapshot->maxEntryDecodedBytes = options.maxEntryDecodedBytes;
+
+        RuntimeTable& table = snapshot->table;
+        table.pakFilename = pakFilename_;
+        table.namesLoaded = options.loadNames;
+
+        // One bulk read for the records, one for the names. This is the whole
+        // reason the v7 table is fixed-size: no per-entry stream reads, no
+        // per-entry allocation, and the arrays below are the final runtime
+        // representation rather than an intermediate parse.
+        std::vector<PakEntryRecord> records(numFiles);
+        if (numFiles > 0) {
+            pakStream_.seekg(static_cast<std::streamoff>(header_.fileTableOffset), std::ios::beg);
+            if (!pakStream_) {
+                Log(PakLogLevel::Error, "PakReader::Open: Failed to seek to file table.");
                 pakStream_.close();
                 return false;
             }
-            info.chunkSize = 1u << record.chunkSizeLog2;
-        }
-
-        if (!table.nameBlob.empty()) {
-            std::string_view name(table.nameBlob.data() + record.nameOffset, record.nameLength);
-            if (!IsValidFilename(std::string(name))) {
-                Log(PakLogLevel::Error, "PakReader::Open: Invalid filename: " + std::string(name));
+            pakStream_.read(reinterpret_cast<char*>(records.data()),
+                            static_cast<std::streamsize>(records.size() * sizeof(PakEntryRecord)));
+            if (!pakStream_) {
+                Log(PakLogLevel::Error, "PakReader::Open: Failed to read entry records.");
                 pakStream_.close();
                 return false;
             }
-            info.filename = name;
         }
-    }
 
-    if (!BuildLookupTable(table)) {
-        Log(PakLogLevel::Error, "PakReader::Open: Duplicate path hash in file table.");
-        pakStream_.close();
-        return false;
-    }
+        if (header_.nameBlobSize > 0) {
+            table.nameBlob.resize(static_cast<size_t>(header_.nameBlobSize));
+            pakStream_.seekg(static_cast<std::streamoff>(header_.nameBlobOffset), std::ios::beg);
+            if (!pakStream_) {
+                Log(PakLogLevel::Error, "PakReader::Open: Failed to seek to name blob.");
+                pakStream_.close();
+                return false;
+            }
+            pakStream_.read(table.nameBlob.data(),
+                            static_cast<std::streamsize>(table.nameBlob.size()));
+            if (!pakStream_) {
+                Log(PakLogLevel::Error, "PakReader::Open: Failed to read name blob.");
+                pakStream_.close();
+                return false;
+            }
+        }
 
-    // Attempt memory-mapped I/O -- close ifstream first to avoid double file handle
-    pakStream_.close();
+        table.infos.resize(numFiles);
+        for (uint32_t i = 0; i < numFiles; ++i) {
+            const PakEntryRecord& record = records[i];
 
-    auto guard = std::make_shared<PakInternal::MappedFileGuard>();
-    guard->mf = PakPlatform::MapFileReadOnly(pakFilename.c_str());
-    if (guard->mf.data && guard->mf.size == pakFileSize) {
-        snapshot->guardPtr = guard.get();
-        snapshot->guard = std::move(guard);
-        snapshot->useMmap = true;
-    } else {
-        // Fallback: re-open ifstream (guard destructor unmaps if needed)
-        snapshot->useMmap = false;
-        pakStream_.open(pakFilename, std::ios::binary);
-        if (!pakStream_) {
-            Log(PakLogLevel::Error, "PakReader::Open: Failed to re-open pak file for streaming.");
+            const uint64_t diskSize = record.compressedSize;
+            const uint8_t compressionFlags = record.flags &
+                (PAK_FLAG_LZ4_COMPRESSED | PAK_FLAG_ZSTD_COMPRESSED);
+            const bool chunked = PakInternal::IsChunked(record.flags);
+            if ((record.flags & ~(PAK_FLAG_LZ4_COMPRESSED | PAK_FLAG_ZSTD_COMPRESSED | PAK_FLAG_CHUNKED)) != 0 ||
+                compressionFlags == (PAK_FLAG_LZ4_COMPRESSED | PAK_FLAG_ZSTD_COMPRESSED) ||
+                (chunked && (compressionFlags == 0 || record.chunkSizeLog2 < 12 || record.chunkSizeLog2 > 24)) ||
+                (!chunked && record.chunkSizeLog2 != 0) ||
+                (compressionFlags == 0 && diskSize != record.originalSize) ||
+                (compressionFlags != 0 && (record.originalSize == 0 || diskSize == 0 ||
+                    record.originalSize > MAX_COMPRESSIBLE_ENTRY_SIZE || diskSize > MAX_COMPRESSIBLE_ENTRY_SIZE)) ||
+                record.originalSize > options.maxEntryDecodedBytes) {
+                Log(PakLogLevel::Error, "PakReader::Open: Invalid entry flags, sizes, or decoded-size budget.");
+                pakStream_.close();
+                return false;
+            }
+            if (record.offset > pakFileSize || diskSize > pakFileSize - record.offset) {
+                Log(PakLogLevel::Error, "PakReader::Open: Entry exceeds archive bounds.");
+                pakStream_.close();
+                return false;
+            }
+            if (record.offset < sizeof(PakHeader) ||
+                overlaps(record.offset, diskSize, header_.fileTableOffset, tableEnd) ||
+                overlaps(record.offset, diskSize, header_.nameBlobOffset, namesEnd)) {
+                Log(PakLogLevel::Error, "PakReader::Open: Entry overlaps archive metadata.");
+                pakStream_.close();
+                return false;
+            }
+            // Names are bounds-checked against the blob size from the header, so
+            // this holds whether or not the blob was actually loaded.
+            if (record.nameLength == 0 ||
+                record.nameOffset > header_.nameBlobSize ||
+                record.nameLength > header_.nameBlobSize - record.nameOffset) {
+                Log(PakLogLevel::Error, "PakReader::Open: Name range outside the name blob.");
+                pakStream_.close();
+                return false;
+            }
+
+            PakFileInfo& info = table.infos[i];
+            info.originalSize = record.originalSize;
+            info.compressedSize = record.compressedSize;
+            info.offset = record.offset;
+            info.pathHash = record.pathHash;
+            info.contentHash = record.contentHash;
+            info.flags = record.flags;
+            info.compressed = PakInternal::IsCompressed(record.flags);
+            if (PakInternal::IsChunked(record.flags)) {
+                if (record.chunkSizeLog2 == 0 || record.chunkSizeLog2 > 31) {
+                    Log(PakLogLevel::Error, "PakReader::Open: Invalid chunk size in entry record.");
+                    pakStream_.close();
+                    return false;
+                }
+                info.chunkSize = 1u << record.chunkSizeLog2;
+            }
+
+            if (!table.nameBlob.empty()) {
+                std::string_view name(table.nameBlob.data() + record.nameOffset, record.nameLength);
+                // Same canonical separator rule as the writer; retain legacy
+                // valid path spelling (including case and dot characters).
+                bool valid = !name.empty() && name.front() != '/' &&
+                    name.find('\\') == std::string_view::npos &&
+                    name.find_first_of("<>:\"|?*\0", 0, 8) == std::string_view::npos &&
+                    name.find("..") == std::string_view::npos;
+                if (!valid || PakPathHash(name) != record.pathHash) {
+                    Log(PakLogLevel::Error, "PakReader::Open: Invalid canonical filename or path hash.");
+                    pakStream_.close();
+                    return false;
+                }
+                if (options.loadNames) info.filename = name;
+            }
+        }
+        if (!options.loadNames) std::vector<char>{}.swap(table.nameBlob);
+
+        if (!BuildLookupTable(table)) {
+            Log(PakLogLevel::Error, "PakReader::Open: Duplicate path hash in file table.");
+            pakStream_.close();
             return false;
         }
+
+        // Attempt memory-mapped I/O -- close ifstream first to avoid double file handle
+        pakStream_.close();
+
+        auto guard = std::make_shared<PakInternal::MappedFileGuard>();
+        guard->mf = PakPlatform::MapFileReadOnly(pakFilename.c_str());
+        if (guard->mf.data && guard->mf.size == pakFileSize) {
+            snapshot->guardPtr = guard.get();
+            snapshot->guard = std::move(guard);
+            snapshot->useMmap = true;
+        } else {
+            // Fallback: re-open ifstream (guard destructor unmaps if needed)
+            snapshot->useMmap = false;
+            pakStream_.open(PakPlatform::PathFromUtf8(pakFilename), std::ios::binary);
+            if (!pakStream_) {
+                Log(PakLogLevel::Error, "PakReader::Open: Failed to re-open pak file for streaming.");
+                return false;
+            }
+        }
+
+        {
+            std::lock_guard cacheLock(cacheMutex_);
+            ResolvePersistentCacheDirectoryLocked();
+        }
+
+        // Publish last. Everything the snapshot points at is fully constructed
+        // before this store, and the release ordering pairs with the acquire load
+        // in AcquireSnapshot() so readers observe it completely initialized.
+        snapshotOwner_ = std::move(snapshot);
+        snapshot_.store(snapshotOwner_.get(), std::memory_order_release);
+
+        Log(PakLogLevel::Info, "PakReader::Open: Opened '" + pakFilename + "' with " +
+            std::to_string(header_.numFiles) + " files" +
+            (snapshotOwner_->useMmap ? " (memory-mapped)" : " (streaming)") + ".");
+        return true;
+    } catch (const fs::filesystem_error&) {
+        CloseLocked();
+        return false;
+    } catch (const std::bad_alloc&) {
+        CloseLocked();
+        return false;
+    } catch (const std::length_error&) {
+        CloseLocked();
+        return false;
     }
-
-    {
-        std::lock_guard cacheLock(cacheMutex_);
-        ResolvePersistentCacheDirectoryLocked();
-    }
-
-    // Publish last. Everything the snapshot points at is fully constructed
-    // before this store, and the release ordering pairs with the acquire load
-    // in AcquireSnapshot() so readers observe it completely initialized.
-    snapshotOwner_ = std::move(snapshot);
-    snapshot_.store(snapshotOwner_.get(), std::memory_order_release);
-
-    Log(PakLogLevel::Info, "PakReader::Open: Opened '" + pakFilename + "' with " +
-        std::to_string(header_.numFiles) + " files" +
-        (snapshotOwner_->useMmap ? " (memory-mapped)" : " (streaming)") + ".");
-    return true;
 }
 
 void PakReader::CloseLocked()
@@ -403,7 +488,7 @@ std::string PakReader::NormalizePath(std::string_view path)
 }
 
 // Builds the open-addressing name index over the path hashes the archive
-// already stores, so opening does no string hashing at all. Kept at <=70%
+// already stores and Open() validates. Kept at <=70%
 // load; the table is sized once and never grows.
 bool PakReader::BuildLookupTable(RuntimeTable& table)
 {
@@ -755,13 +840,29 @@ PakStatus PakReader::Load(PakFileHandle handle, std::vector<uint8_t>& outData) c
     const ReadSnapshot& snapshot = *snapshotPtr;
 
     const auto& entry = snapshot.table.infos[handle.index];
-    if (entry.originalSize > static_cast<uint64_t>((std::numeric_limits<size_t>::max)())) {
+    if (entry.originalSize > snapshot.maxEntryDecodedBytes ||
+        entry.originalSize > static_cast<uint64_t>(outData.max_size())) {
         outData.clear();
         return PakStatus::InvalidArgument;
     }
 
-    outData.resize(static_cast<size_t>(entry.originalSize));
-    status = ReadEntryWithCache(handle, entry, outData, nullptr, snapshot);
+    // Validate structural and decoder constraints before allocation, rather
+    // than resizing from an untrusted declaration and checking afterward.
+    status = ValidateReadRequest(entry, entry.originalSize, snapshot);
+    if (status != PakStatus::Ok) {
+        outData.clear();
+        return status;
+    }
+    try {
+        outData.resize(static_cast<size_t>(entry.originalSize));
+        status = ReadEntryWithCache(handle, entry, outData, nullptr, snapshot);
+    } catch (const fs::filesystem_error&) {
+        status = PakStatus::IoError;
+    } catch (const std::bad_alloc&) {
+        status = PakStatus::IoError;
+    } catch (const std::length_error&) {
+        status = PakStatus::InvalidArgument;
+    }
     if (status != PakStatus::Ok) outData.clear();
     return status;
 }

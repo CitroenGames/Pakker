@@ -431,7 +431,8 @@ struct PakOpenOptions {
     // comment below.
     bool verifyOnRead = false;
 
-    // When false, the archive's name blob is not read into memory. Lookups
+    // When false, the archive's name blob is not retained after Open(). Names
+    // are still read transiently to validate canonical paths and path hashes. Lookups
     // still work -- Find() hashes the path and matches on the 64-bit path
     // hash -- but the name is no longer available to confirm the match, so a
     // hash collision would resolve to the wrong entry instead of failing, and
@@ -442,6 +443,24 @@ struct PakOpenOptions {
     // IDs can drop tens of megabytes across a full mount. Leave it on for
     // tools, editors, and anything that reports asset paths to a human.
     bool loadNames = true;
+
+    // Caller budgets, checked before archive-controlled allocations. Defaults
+    // preserve the format's existing entry ceiling and decoded-size behavior.
+    // Zero is a real limit (only empty archives / entries fit), not unlimited.
+    uint64_t maxEntries = PakInternal::MAX_FILES_IN_PAK;
+
+    // Conservative simultaneous element-storage budget: on-disk records,
+    // PakFileInfo elements, the complete name blob (including transient names
+    // when loadNames=false), and actual power-of-two LookupSlot storage. This
+    // is not a process RSS limit: allocator bookkeeping, snapshot/path objects,
+    // mmap pages, payload buffers and decoded caches are separate. Names are
+    // validated without per-entry allocations. Native container size limits
+    // are checked separately. UINT64_MAX preserves the prior default policy.
+    uint64_t maxMetadataBytes = UINT64_MAX;
+
+    // Maximum declared decoded size of each entry. Open() rejects entries
+    // above it; Load() rechecks before resizing the caller's output vector.
+    uint64_t maxEntryDecodedBytes = UINT64_MAX;
 };
 
 // ---------------------------------------------------------------------------
@@ -838,6 +857,7 @@ private:
         const PakInternal::MappedFileGuard* guardPtr = nullptr;
         bool useMmap = false;
         bool verifyOnRead = false;
+        uint64_t maxEntryDecodedBytes = UINT64_MAX;
         uint64_t fileSize = 0;
         uint64_t archiveFingerprint = 0;
     };

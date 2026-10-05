@@ -4,8 +4,17 @@
 #include <cstdint>
 #include <cstddef>
 #include <string>
+#include <string_view>
+#include <filesystem>
 
 namespace PakPlatform {
+
+// Filesystem strings crossing the public API are UTF-8 on every platform.
+// Keep conversion explicit so Windows never interprets them using the ANSI
+// code page. Native filesystem::path values remain native internally.
+std::filesystem::path PathFromUtf8(std::string_view path);
+std::string PathToUtf8(const std::filesystem::path& path);
+std::string GenericPathToUtf8(const std::filesystem::path& path);
 
 struct MappedFile {
     void* data = nullptr;

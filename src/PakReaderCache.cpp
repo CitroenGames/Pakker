@@ -104,10 +104,10 @@ bool PakReader::ClearPersistentCache()
     if (directory.empty()) return true;
 
     std::error_code ec;
-    if (!fs::exists(directory, ec)) return !ec;
+    if (!fs::exists(PakPlatform::PathFromUtf8(directory), ec)) return !ec;
 
     bool ok = true;
-    for (fs::recursive_directory_iterator it(directory, ec), end; !ec && it != end; it.increment(ec)) {
+    for (fs::recursive_directory_iterator it(PakPlatform::PathFromUtf8(directory), ec), end; !ec && it != end; it.increment(ec)) {
         if (!it->is_regular_file(ec)) continue;
         const fs::path path = it->path();
         if (path.extension() == ".pkc" || path.extension() == ".tmp") {
@@ -156,9 +156,9 @@ void PakReader::ResolvePersistentCacheDirectoryLocked() const
 std::string PakReader::PersistentCachePathLocked(CacheKey key) const
 {
     std::string name = Hex64(key.high) + Hex64(key.low);
-    fs::path root(effectivePersistentCacheDirectory_);
+    fs::path root = PakPlatform::PathFromUtf8(effectivePersistentCacheDirectory_);
     fs::path shard = name.substr(0, 2);
-    return (root / shard / (name + ".pkc")).string();
+    return PakPlatform::PathToUtf8(root / shard / (name + ".pkc"));
 }
 
 void PakReader::TrimShardLocked(MemoryCacheShard& shard, uint64_t shardBudget) const
@@ -218,7 +218,7 @@ void PakReader::TrimPersistentCache() const
     }
 
     std::error_code ec;
-    if (!fs::exists(directory, ec)) return;
+    if (!fs::exists(PakPlatform::PathFromUtf8(directory), ec)) return;
 
     struct FileRecord {
         fs::path path;
@@ -228,7 +228,7 @@ void PakReader::TrimPersistentCache() const
 
     std::vector<FileRecord> files;
     uint64_t total = 0;
-    for (fs::recursive_directory_iterator it(directory, ec), end; !ec && it != end; it.increment(ec)) {
+    for (fs::recursive_directory_iterator it(PakPlatform::PathFromUtf8(directory), ec), end; !ec && it != end; it.increment(ec)) {
         if (!it->is_regular_file(ec) || it->path().extension() != ".pkc") continue;
         uint64_t size = static_cast<uint64_t>(it->file_size(ec));
         if (ec) {
@@ -437,7 +437,7 @@ bool PakReader::TryLoadPersistentCache(CacheKey key,
         pathString = PersistentCachePathLocked(key);
     }
 
-    std::ifstream stream(pathString, std::ios::binary | std::ios::ate);
+    std::ifstream stream(PakPlatform::PathFromUtf8(pathString), std::ios::binary | std::ios::ate);
     if (!stream) {
         std::lock_guard cacheLock(cacheMutex_);
         ++cacheStats_.persistentMisses;
@@ -490,7 +490,7 @@ bool PakReader::TryLoadPersistentCache(CacheKey key,
     }
 
     std::error_code ec;
-    fs::last_write_time(pathString, fs::file_time_type::clock::now(), ec);
+    fs::last_write_time(PakPlatform::PathFromUtf8(pathString), fs::file_time_type::clock::now(), ec);
 
     outData = std::move(data);
     {
@@ -514,7 +514,7 @@ void PakReader::StorePersistentCache(CacheKey key, const std::vector<uint8_t>& d
     }
 
     std::error_code ec;
-    fs::path path(pathString);
+    fs::path path = PakPlatform::PathFromUtf8(pathString);
     fs::create_directories(path.parent_path(), ec);
     if (ec) return;
     if (fs::exists(path, ec) && !ec) return;
