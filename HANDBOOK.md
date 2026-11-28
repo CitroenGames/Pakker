@@ -19,7 +19,7 @@ The current archive format is v8-only.
 |------|---------|
 | `src/Pak.h` | Public API, archive structures, runtime handles, cache options, `PakMount`, and thread-safety contract |
 | `src/PakInternal.h` | Private implementation header: codec-neutral size ceiling and FNV fingerprint helpers (non-persisted values only) shared across the files below |
-| `src/PakHash.cpp` | XXH64 wrappers behind `PakPathHash()` / `PakInternal::HashBytesFast()`; the only translation unit that includes the vendored xxHash header |
+| `src/PakHash.cpp` | XXH64 wrappers behind `PakPathHash()` / `PakInternal::HashBytesFast()` and the incremental `PakInternal::PakHashState`; the only translation unit that includes the vendored xxHash header |
 | `src/PakCommon.cpp` | Shared archive-format contract: logging, path/filename validation, header and file-table I/O, encryption |
 | `src/PakCompression.h`, `src/PakCompression.cpp` | Shared LZ4/Zstd compress+decompress dispatch; the only translation unit that includes the vendor codec headers |
 | `src/PakBuilder.cpp` | `Pakker` build-time API: create, extract, list, validate (incl. deep content-hash verification), and modify PAK files |
@@ -27,6 +27,7 @@ The current archive format is v8-only.
 | `src/PakReaderCache.cpp` | `PakReader` decoded-cache subsystem: O(1) memory LRU, persistent disk cache, cache-key generation, and source-byte verification |
 | `src/PakMount.cpp` | `PakMount`: layered virtual filesystem composing multiple `PakReader` instances with override semantics |
 | `src/PakLooseOverlay.h`, `src/PakLooseOverlay.cpp` | `PakLooseOverlay`: dev-only loose-file hot-reload override wrapping a `PakReader` |
+| `src/PakIssuedAllocator.hpp` | Optional caller-supplied allocation policy (`PakIssuedAllocationPolicy`) and the `PakIssuedAllocator` / `PakIssuedVector` / `PakIssuedString` types the reader's long-lived bookkeeping uses |
 | `src/PakPlatform.h` | Small platform abstraction for mmap, prefetch hints, and default cache directory discovery |
 | `src/PakPlatform.cpp` | Windows/POSIX platform implementation and `PAK_NO_MMAP` fallback |
 | `src/vendor/lz4.c`, `src/vendor/lz4.h` | Vendored LZ4 dependency used for per-file compression |
@@ -294,12 +295,24 @@ write them sequentially in input order. Two properties are load-bearing:
 The folder builder reads each file straight into its result buffer, so asset
 bytes are never copied merely to hand them to the encoder.
 
+An entry stored as-is (no compression, no key) that is larger than
+`PakOptions::streamEntriesAbove` never joins a batch: `CopyStoredEntry` copies
+it on the writing thread, in sorted position, in 1 MiB blocks, hashing it with
+`PakHashState` as it goes. Batches end before it, so the write order and the
+bytes are unchanged; `StreamedFolderEntriesMatchBatch` asserts byte identity
+against the batch path at several thresholds and alignments.
+
 ## Runtime Read Path
 
 `PakReader::Open()` is the setup boundary:
 
 1. Map the whole archive read-only. If that fails, open it as a stream for
-   serialized ifstream reads instead.
+   serialized ifstream reads instead. With `PakOpenOptions::regionOffset` /
+   `regionSize` the archive is a sub-range of the file: the region is
+   bounds-checked against the file, the mapping exposes only the region
+   (`MappedFile::headSkip` remembers where the OS mapping really starts so
+   unmap, prefetch and page release stay page-aligned), and every stream seek
+   adds `regionBase_`. From here on all sizes and offsets are region-relative.
 2. Read the header (from the mapping, or from the stream).
 3. Compute an archive fingerprint used by the decoded persistent cache.
 4. Bounds-check the metadata layout and budgets, then prefetch the record
@@ -417,6 +430,14 @@ Important constraints:
   counter is relaxed-atomic so uncached mapped reads do not serialize on it.
 
 Do not move a `PakReader` while other threads are using it.
+
+A `PakReader` constructed with a `PakIssuedAllocationPolicy` draws its
+long-lived bookkeeping from that policy. Every such allocation holds a
+`shared_ptr` to the policy, so the policy outlives anything it served,
+including mapping guards kept alive by outstanding views. Code that adds a
+reader-owned container or `shared_ptr` should allocate it with
+`PakIssuedAllocator<T>(originalPolicy_)`, and code that adds reader-held memory
+the policy cannot see should call `mark_incomplete()`.
 
 `PakMount` is thread-safe for concurrent reads, and composes with the above:
 

@@ -17,6 +17,7 @@
 #include <span>
 
 #include "PakPlatform.h"
+#include "PakIssuedAllocator.hpp"
 
 // ---------------------------------------------------------------------------
 // Logging
@@ -207,6 +208,22 @@ size_t ThreadShardIndex() noexcept;
 // the byte-at-a-time FNV-1a used for structural fingerprints, which matters
 // wherever whole archives get hashed.
 uint64_t HashBytesFast(const void* data, size_t size) noexcept;
+
+// Incremental XXH64 (seed 0): Digest() over any split of the bytes equals
+// HashBytesFast over the whole buffer. The xxHash state lives in an opaque,
+// aligned buffer so the vendored header stays confined to PakHash.cpp, which
+// asserts that the buffer is large enough.
+class PakHashState {
+public:
+    PakHashState() noexcept;
+    void Reset() noexcept;
+    void Update(const void* data, size_t size) noexcept;
+    uint64_t Digest() const noexcept;
+
+private:
+    static constexpr size_t kStateBytes = 96;
+    alignas(8) unsigned char state_[kStateBytes];
+};
 
 // A counter incremented on the hot read path from many threads at once.
 //
@@ -418,6 +435,17 @@ struct PakOptions {
     // content set. Output ordering stays deterministic regardless of worker
     // count: entries are encoded in parallel but written in input order.
     uint32_t workerThreads = 0;
+
+    // CreatePakFromFolder copies an entry larger than this many bytes straight
+    // from its file into the pak in 1 MiB blocks, hashing it as it goes,
+    // instead of reading it whole into an encode batch, so memory stays
+    // bounded however large one asset is. It applies only to an entry stored
+    // as-is (compression None and no encryption key), where the streamed entry
+    // is byte-identical to what the batch path writes; a compressed or
+    // encrypted entry always takes the batch path. The default is the batch
+    // byte bound. A smaller value is a test seam that sends small entries down
+    // the streamed path so the two paths can be compared byte for byte.
+    uint64_t streamEntriesAbove = 128ull * 1024 * 1024;
 };
 
 // ---------------------------------------------------------------------------
@@ -434,6 +462,12 @@ struct PakOpenOptions {
     // View() is never verified, even when this is enabled -- see View()'s doc
     // comment below.
     bool verifyOnRead = false;
+
+    // Open a pak stored inside a larger file: it starts at regionOffset and is regionSize bytes long
+    // (0 = to the end of the file). Every offset in the pak is relative to regionOffset. This is how a
+    // pak that is stored uncompressed in an APK is read in place, without extracting it.
+    uint64_t regionOffset = 0;
+    uint64_t regionSize = 0;
 
     // When false, the archive's name blob is not retained after Open(). Names
     // are still read transiently to validate canonical paths and path hashes. Lookups
@@ -661,7 +695,8 @@ private:
 class PakReader {
 public:
     // encryptionKey: pass empty string for no encryption (default, fastest)
-    explicit PakReader(const std::string& encryptionKey = "");
+    explicit PakReader(const std::string& encryptionKey = "",
+        std::shared_ptr<PakIssuedAllocationPolicy> allocationPolicy = {});
     ~PakReader();
 
     // Non-copyable, movable
@@ -835,14 +870,19 @@ private:
     // the names as a second, and the lookup table is built in place over
     // hashes the archive already stores.
     struct RuntimeTable {
-        std::vector<PakFileInfo> infos;
-        std::vector<char> nameBlob;            // empty when names are not resident
-        std::vector<PakInternal::LookupSlot> lookup;
+        explicit RuntimeTable(const std::shared_ptr<PakIssuedAllocationPolicy>& policy = {})
+            : infos(PakIssuedAllocator<PakFileInfo>(policy)),
+              nameBlob(PakIssuedAllocator<char>(policy)),
+              lookup(PakIssuedAllocator<PakInternal::LookupSlot>(policy)),
+              pakFilename(PakIssuedAllocator<char>(policy)) {}
+        PakIssuedVector<PakFileInfo> infos;
+        PakIssuedVector<char> nameBlob;            // empty when names are not resident
+        PakIssuedVector<PakInternal::LookupSlot> lookup;
         uint64_t lookupMask = 0;
         bool namesLoaded = false;
         // Kept in the immutable snapshot so in-flight prefetches do not need
         // to copy the archive path on every handle operation.
-        std::string pakFilename;
+        PakIssuedString pakFilename;
     };
 
     // Immutable read-path state, published as a unit by Open() and retired
@@ -865,6 +905,8 @@ private:
     // already handed out stay valid regardless, because PakView and PakSpan
     // hold their own shared_ptr to the mapping guard.
     struct ReadSnapshot {
+        explicit ReadSnapshot(const std::shared_ptr<PakIssuedAllocationPolicy>& policy = {})
+            : table(policy) {}
         RuntimeTable table;
         std::shared_ptr<PakInternal::MappedFileGuard> guard;
         const PakInternal::MappedFileGuard* guardPtr = nullptr;
@@ -932,9 +974,13 @@ private:
     std::string PersistentCachePathLocked(CacheKey key) const;
     bool HasPersistentCacheDirectoryLocked() const;
 
-    std::string encryptionKey_;
+    // Established before any reader-owned allocation; allocate_shared allocator
+    // copies keep the genuine policy/code owner alive through weak control frees.
+    std::shared_ptr<PakIssuedAllocationPolicy> originalPolicy_;
+    PakIssuedString encryptionKey_;
     mutable std::ifstream pakStream_;
-    std::string pakFilename_;
+    uint64_t regionBase_ = 0; // file offset of the pak start (PakOpenOptions::regionOffset)
+    PakIssuedString pakFilename_;
     PakInternal::PakHeader header_{};
     uint32_t alignment_ = 1;
 

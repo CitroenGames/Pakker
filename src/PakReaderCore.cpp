@@ -16,7 +16,7 @@ namespace fs = std::filesystem;
 
 using namespace PakInternal;
 
-static void EncryptDecryptSpan(std::span<uint8_t> data, const std::string& key,
+static void EncryptDecryptSpan(std::span<uint8_t> data, std::string_view key,
                                uint64_t keyOffset = 0)
 {
     if (data.empty() || key.empty()) return;
@@ -72,8 +72,11 @@ static std::string EntryLabel(const PakFileInfo& entry)
 // PakReader -- runtime read-only API for shipping builds
 // ===========================================================================
 
-PakReader::PakReader(const std::string& encryptionKey)
-    : encryptionKey_(encryptionKey)
+PakReader::PakReader(const std::string& encryptionKey,
+    std::shared_ptr<PakIssuedAllocationPolicy> allocationPolicy)
+    : originalPolicy_(std::move(allocationPolicy)),
+      encryptionKey_(encryptionKey.begin(), encryptionKey.end(), PakIssuedAllocator<char>(originalPolicy_)),
+      pakFilename_(PakIssuedAllocator<char>(originalPolicy_))
 {
 }
 
@@ -116,11 +119,13 @@ PakReader::PakReader(PakReader&& other) noexcept
     std::unique_lock lock(other.mutex_);
     std::lock_guard cacheLock(other.cacheMutex_);
 
+    originalPolicy_ = std::move(other.originalPolicy_);
     encryptionKey_ = std::move(other.encryptionKey_);
     pakStream_ = std::move(other.pakStream_);
     pakFilename_ = std::move(other.pakFilename_);
     header_ = other.header_;
     alignment_ = other.alignment_;
+    regionBase_ = other.regionBase_;
 
     snapshotOwner_ = std::move(other.snapshotOwner_);
     snapshot_.store(other.snapshot_.load(std::memory_order_relaxed),
@@ -159,11 +164,13 @@ PakReader& PakReader::operator=(PakReader&& other) noexcept
 
     std::scoped_lock cacheLock(cacheMutex_, other.cacheMutex_);
 
+    originalPolicy_ = std::move(other.originalPolicy_);
     encryptionKey_ = std::move(other.encryptionKey_);
     pakStream_ = std::move(other.pakStream_);
     pakFilename_ = std::move(other.pakFilename_);
     header_ = other.header_;
     alignment_ = other.alignment_;
+    regionBase_ = other.regionBase_;
 
     snapshotOwner_ = std::move(other.snapshotOwner_);
     snapshot_.store(other.snapshot_.load(std::memory_order_relaxed),
@@ -197,33 +204,62 @@ bool PakReader::Open(const std::string& pakFilename, const PakOpenOptions& optio
     try {
         pakFilename_ = pakFilename;
 
+        // A pak may be a sub-range of a larger container file (for example
+        // an asset stored uncompressed inside an application package). Every
+        // offset in the archive is relative to regionBase_; pakFileSize is
+        // the region's length, never the container's.
+        regionBase_ = options.regionOffset;
+        const auto resolveRegion = [&](uint64_t containerSize, uint64_t& regionSize) {
+            if (regionBase_ > containerSize ||
+                (options.regionSize != 0 && options.regionSize > containerSize - regionBase_)) {
+                Log(PakLogLevel::Error, "PakReader::Open: Region outside the file: " + pakFilename);
+                return false;
+            }
+            regionSize = options.regionSize != 0 ? options.regionSize : containerSize - regionBase_;
+            return true;
+        };
+
         // Map first. On the mapped path the archive is opened exactly once and
         // the header, record table and name blob are parsed in place: no
         // stream, no bulk copy of the metadata, and no close-and-reopen to
         // switch to the mapping afterwards. The stream is only the fallback
         // for when mapping is unavailable.
-        auto guard = std::make_shared<PakInternal::MappedFileGuard>();
+        auto guard = std::allocate_shared<PakInternal::MappedFileGuard>(
+            PakIssuedAllocator<PakInternal::MappedFileGuard>(originalPolicy_));
         guard->mf = PakPlatform::MapFileReadOnly(pakFilename.c_str());
-        const auto* mapped = static_cast<const uint8_t*>(guard->mf.data);
-        const bool useMmap = mapped != nullptr;
+        const bool useMmap = guard->mf.data != nullptr;
         if (!useMmap) guard.reset();
 
         uint64_t pakFileSize = 0;
+        const uint8_t* mapped = nullptr;
         if (useMmap) {
-            pakFileSize = guard->mf.size;
+            if (!resolveRegion(guard->mf.size, pakFileSize)) return false;
+            if (regionBase_ != 0 || pakFileSize != guard->mf.size) {
+                // Expose only the region; UnmapFile still releases the whole mapping.
+                guard->mf.data = static_cast<char*>(guard->mf.data) + regionBase_;
+                guard->mf.headSkip = regionBase_;
+                guard->mf.size = pakFileSize;
+            }
+            mapped = static_cast<const uint8_t*>(guard->mf.data);
             if (!ReadPakHeader(mapped, pakFileSize, header_)) return false;
         } else {
+            if (originalPolicy_) originalPolicy_->mark_incomplete();
             pakStream_.open(PakPlatform::PathFromUtf8(pakFilename), std::ios::binary);
             if (!pakStream_) {
                 Log(PakLogLevel::Error, "PakReader::Open: Unable to open pak file: " + pakFilename);
                 return false;
             }
-            if (!ReadPakHeader(pakStream_, header_)) {
+            pakStream_.seekg(0, std::ios::end);
+            const uint64_t containerSize = SafeStreamPos(pakStream_, pakStream_.tellg());
+            if (!pakStream_ || !resolveRegion(containerSize, pakFileSize)) {
                 pakStream_.close();
                 return false;
             }
-            pakStream_.seekg(0, std::ios::end);
-            pakFileSize = SafeStreamPos(pakStream_, pakStream_.tellg());
+            pakStream_.seekg(static_cast<std::streamoff>(regionBase_), std::ios::beg);
+            if (!pakStream_ || !ReadPakHeader(pakStream_, header_)) {
+                pakStream_.close();
+                return false;
+            }
         }
         alignment_ = (header_.alignment > 0) ? header_.alignment : 1;
 
@@ -234,6 +270,7 @@ bool PakReader::Open(const std::string& pakFilename, const PakOpenOptions& optio
             std::string pathForHash = ec ? pakFilename : PakPlatform::PathToUtf8(absolutePath);
             HashString(fingerprint, pathForHash);
             HashValue(fingerprint, pakFileSize);
+            HashValue(fingerprint, regionBase_);
             HashValue(fingerprint, header_.numFiles);
             HashValue(fingerprint, header_.fileTableOffset);
             uint64_t modifiedTime = FileTimeFingerprint(PakPlatform::PathFromUtf8(pakFilename));
@@ -315,7 +352,8 @@ bool PakReader::Open(const std::string& pakFilename, const PakOpenOptions& optio
             PakPlatform::PrefetchMappedRanges(guard->mf, metadata, 2);
         }
 
-        auto snapshot = std::make_shared<ReadSnapshot>();
+        auto snapshot = std::allocate_shared<ReadSnapshot>(
+            PakIssuedAllocator<ReadSnapshot>(originalPolicy_), originalPolicy_);
         snapshot->fileSize = pakFileSize;
         snapshot->archiveFingerprint = fingerprint;
         snapshot->verifyOnRead = options.verifyOnRead;
@@ -341,7 +379,7 @@ bool PakReader::Open(const std::string& pakFilename, const PakOpenOptions& optio
         } else if (numFiles > 0) {
             records.resize(numFiles);
             recordBase = reinterpret_cast<const uint8_t*>(records.data());
-            pakStream_.seekg(static_cast<std::streamoff>(header_.fileTableOffset), std::ios::beg);
+            pakStream_.seekg(static_cast<std::streamoff>(regionBase_ + header_.fileTableOffset), std::ios::beg);
             if (!pakStream_) {
                 Log(PakLogLevel::Error, "PakReader::Open: Failed to seek to file table.");
                 pakStream_.close();
@@ -358,7 +396,7 @@ bool PakReader::Open(const std::string& pakFilename, const PakOpenOptions& optio
 
         if (!useMmap && header_.nameBlobSize > 0) {
             table.nameBlob.resize(static_cast<size_t>(header_.nameBlobSize));
-            pakStream_.seekg(static_cast<std::streamoff>(header_.nameBlobOffset), std::ios::beg);
+            pakStream_.seekg(static_cast<std::streamoff>(regionBase_ + header_.nameBlobOffset), std::ios::beg);
             if (!pakStream_) {
                 Log(PakLogLevel::Error, "PakReader::Open: Failed to seek to name blob.");
                 pakStream_.close();
@@ -490,7 +528,7 @@ bool PakReader::Open(const std::string& pakFilename, const PakOpenOptions& optio
                 return false;
             }
         }
-        if (!options.loadNames) std::vector<char>{}.swap(table.nameBlob);
+        if (!options.loadNames) decltype(table.nameBlob){table.nameBlob.get_allocator()}.swap(table.nameBlob);
 
         if (!BuildLookupTable(table)) {
             Log(PakLogLevel::Error, "PakReader::Open: Duplicate path hash in file table.");
@@ -558,6 +596,7 @@ void PakReader::CloseLocked()
     pakStream_.close();
     header_ = PakHeader{};
     alignment_ = 1;
+    regionBase_ = 0;
     pakFilename_.clear();
 
     std::lock_guard cacheLock(cacheMutex_);
@@ -814,7 +853,7 @@ PakStatus PakReader::ReadEntryToBuffer(const PakFileInfo& entry,
             }
             std::lock_guard streamLock(streamMutex_);
             pakStream_.clear();
-            pakStream_.seekg(entry.offset, std::ios::beg);
+            pakStream_.seekg(static_cast<std::streamoff>(regionBase_ + entry.offset), std::ios::beg);
             if (!pakStream_) return PakStatus::IoError;
             pakStream_.read(reinterpret_cast<char*>(output.data()),
                             static_cast<std::streamsize>(diskSize));
@@ -849,7 +888,7 @@ PakStatus PakReader::ReadEntryToBuffer(const PakFileInfo& entry,
         } else {
             std::lock_guard streamLock(streamMutex_);
             pakStream_.clear();
-            pakStream_.seekg(entry.offset, std::ios::beg);
+            pakStream_.seekg(static_cast<std::streamoff>(regionBase_ + entry.offset), std::ios::beg);
             if (!pakStream_) return PakStatus::IoError;
             pakStream_.read(reinterpret_cast<char*>(compressedScratch.data()),
                             static_cast<std::streamsize>(diskSize));
@@ -1030,7 +1069,7 @@ PakStatus PakReader::ReadRange(PakFileHandle handle, uint64_t rangeOffset,
             } else {
                 std::lock_guard streamLock(streamMutex_);
                 pakStream_.clear();
-                pakStream_.seekg(entry.offset, std::ios::beg);
+                pakStream_.seekg(static_cast<std::streamoff>(regionBase_ + entry.offset), std::ios::beg);
                 if (!pakStream_) return PakStatus::IoError;
                 pakStream_.read(reinterpret_cast<char*>(payloadScratch.data()),
                                 static_cast<std::streamsize>(payloadScratch.size()));
@@ -1088,7 +1127,7 @@ PakStatus PakReader::ReadRange(PakFileHandle handle, uint64_t rangeOffset,
         }
         std::lock_guard streamLock(streamMutex_);
         pakStream_.clear();
-        pakStream_.seekg(diskOffset, std::ios::beg);
+        pakStream_.seekg(static_cast<std::streamoff>(regionBase_ + diskOffset), std::ios::beg);
         if (!pakStream_) return PakStatus::IoError;
         if (!destination.empty()) {
             pakStream_.read(reinterpret_cast<char*>(destination.data()),
@@ -1237,7 +1276,7 @@ PakStatus PakReader::Prefetch(PakFileHandle handle) const
     if (entry.compressedSize == 0) return PakStatus::Ok;
     if (!snapshot.useMmap || !snapshot.guardPtr || !snapshot.guardPtr->mf.data) {
         if (!PakPlatform::PrefetchFileRange(snapshot.table.pakFilename.c_str(),
-                                            entry.offset, entry.compressedSize)) {
+                                            regionBase_ + entry.offset, entry.compressedSize)) {
             return PakStatus::IoError;
         }
         return PakStatus::Ok;

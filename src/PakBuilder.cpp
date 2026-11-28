@@ -32,6 +32,11 @@ namespace {
 
 constexpr size_t kMaxBatchEntries = 4096;
 constexpr uint64_t kMaxBatchBytes = 128ull * 1024 * 1024;
+static_assert(PakOptions{}.streamEntriesAbove == kMaxBatchBytes,
+              "By default an entry streams exactly when it is too large for a batch of its own.");
+
+// Block size of the streamed copy of a large stored entry.
+constexpr size_t kStreamBlockBytes = 1024 * 1024;
 
 // One entry's encode result: the exact bytes to write plus what the file
 // table needs to record about them.
@@ -188,6 +193,78 @@ static bool WritePadding(std::ostream& stream, uint32_t alignment)
         }
     }
     return true;
+}
+
+enum class StreamedEntryStatus { Written, Skipped, Failed };
+
+// Copies one stored entry (compression None, no encryption) from its file to
+// the end of the pak in kStreamBlockBytes blocks, accumulating its content
+// hash as it goes, and appends its record to `entries`.
+//
+// The output is byte-identical to the batch path for the same file: that path
+// stores such an entry's bytes unchanged with flags 0 and no chunking, hashes
+// exactly those bytes, and writes the same alignment padding before them. The
+// size is taken from the opened file just as the batch path does. A file that
+// cannot be opened is skipped with a warning, as in the batch path; a read
+// failure after bytes have reached the pak fails the build, because those
+// bytes cannot be taken back.
+static StreamedEntryStatus CopyStoredEntry(const fs::path& diskPath, const std::string& name,
+                                           uint32_t alignment, std::ostream& pakStream,
+                                           std::vector<PakEntry>& entries)
+{
+    std::ifstream file(diskPath, std::ios::binary | std::ios::ate);
+    if (!file) {
+        Log(PakLogLevel::Warning,
+            "CreatePakFromFolder: Failed to open file: " + PakPlatform::PathToUtf8(diskPath));
+        return StreamedEntryStatus::Skipped;
+    }
+    const auto fileSize = file.tellg();
+    if (fileSize == std::streampos(-1)) {
+        Log(PakLogLevel::Warning,
+            "CreatePakFromFolder: Failed to get file size: " + PakPlatform::PathToUtf8(diskPath));
+        return StreamedEntryStatus::Skipped;
+    }
+    file.seekg(0, std::ios::beg);
+    if (!file) {
+        Log(PakLogLevel::Warning,
+            "CreatePakFromFolder: Failed to read file: " + PakPlatform::PathToUtf8(diskPath));
+        return StreamedEntryStatus::Skipped;
+    }
+
+    if (!WritePadding(pakStream, alignment)) {
+        Log(PakLogLevel::Error, "CreatePakFromFolder: Failed to write alignment padding.");
+        return StreamedEntryStatus::Failed;
+    }
+    const uint64_t currentOffset = SafeStreamPos(pakStream, pakStream.tellp());
+    if (!pakStream) {
+        Log(PakLogLevel::Error, "CreatePakFromFolder: Failed to get stream position.");
+        return StreamedEntryStatus::Failed;
+    }
+
+    const uint64_t size = static_cast<uint64_t>(fileSize);
+    const std::unique_ptr<char[]> block(new char[kStreamBlockBytes]);
+    PakHashState hash;
+    for (uint64_t remaining = size; remaining > 0;) {
+        const size_t count = static_cast<size_t>(
+            (std::min)(remaining, static_cast<uint64_t>(kStreamBlockBytes)));
+        file.read(block.get(), static_cast<std::streamsize>(count));
+        if (!file) {
+            Log(PakLogLevel::Error,
+                "CreatePakFromFolder: Failed to read file: " + PakPlatform::PathToUtf8(diskPath));
+            return StreamedEntryStatus::Failed;
+        }
+        hash.Update(block.get(), count);
+        pakStream.write(block.get(), static_cast<std::streamsize>(count));
+        if (!pakStream) {
+            Log(PakLogLevel::Error, "CreatePakFromFolder: Failed to write data for file: " + name);
+            return StreamedEntryStatus::Failed;
+        }
+        remaining -= count;
+    }
+
+    entries.emplace_back(name, currentOffset, size, size, static_cast<uint8_t>(0), hash.Digest(),
+                         PakPathHash(name));
+    return StreamedEntryStatus::Written;
 }
 
 // ===========================================================================
@@ -776,13 +853,31 @@ bool Pakker::CreatePakFromFolder(const std::string& pakFilename,
     // than the size of the content tree.
     const uint32_t workerCount = ResolveWorkerCount(options.workerThreads);
 
+    // A large entry stored as-is never joins a batch: CopyStoredEntry copies
+    // it on this thread, in sorted position, in bounded memory. Batches end
+    // before it, so the write order is unchanged.
+    const bool storedAsIs = options.compression == PakCompression::None && encryptionKey_.empty();
+    const auto streamsEntry = [&](size_t index) {
+        return storedAsIs && filePaths[index].size > options.streamEntriesAbove;
+    };
+
     std::vector<EncodedEntry> encoded;
     for (size_t batchStart = 0; batchStart < filePaths.size(); ) {
+        if (streamsEntry(batchStart)) {
+            const SourceFile& source = filePaths[batchStart];
+            if (CopyStoredEntry(source.diskPath, source.name, alignment, pakStream, entries) ==
+                StreamedEntryStatus::Failed) {
+                return false;
+            }
+            ++batchStart;
+            continue;
+        }
+
         size_t batchEnd = batchStart;
         uint64_t batchBytes = 0;
         while (batchEnd < filePaths.size() &&
                batchEnd - batchStart < kMaxBatchEntries &&
-               (batchEnd == batchStart || batchBytes < kMaxBatchBytes)) {
+               (batchEnd == batchStart || (batchBytes < kMaxBatchBytes && !streamsEntry(batchEnd)))) {
             batchBytes += filePaths[batchEnd].size;
             ++batchEnd;
         }

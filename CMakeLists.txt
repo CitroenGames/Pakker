@@ -42,10 +42,8 @@ target_compile_options(${PROJECT_NAME} PRIVATE
 # The warning options above are scoped to CXX so the vendored LZ4/Zstd C
 # sources are not held to this project's standards. That scoping is not enough
 # on its own under PAK_WARNINGS_AS_ERRORS: MSVC still applies /WX to the C
-# files, and the vendored Zstd tree has a pre-existing C4013 in
-# zstd_preSplit.c that then fails the build. Turn warnings-as-errors back off
-# for vendored sources explicitly -- we do not maintain that code and should
-# not gate our builds on it.
+# files. Turn warnings-as-errors back off for vendored sources explicitly --
+# we do not maintain that code and should not gate our builds on it.
 if(PAK_WARNINGS_AS_ERRORS)
     file(GLOB_RECURSE PAK_VENDOR_SOURCES "src/vendor/*.c" "src/vendor/*.cpp")
     if(PAK_VENDOR_SOURCES)
@@ -137,7 +135,7 @@ if(CMAKE_PROJECT_NAME STREQUAL PROJECT_NAME)
         LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR}
         RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR}
     )
-    install(FILES src/Pak.h src/PakPlatform.h src/PakLooseOverlay.h DESTINATION ${CMAKE_INSTALL_INCLUDEDIR})
+    install(FILES src/Pak.h src/PakPlatform.h src/PakIssuedAllocator.hpp src/PakLooseOverlay.h DESTINATION ${CMAKE_INSTALL_INCLUDEDIR})
 
     write_basic_package_version_file(
         "${CMAKE_CURRENT_BINARY_DIR}/PakkerConfigVersion.cmake"
