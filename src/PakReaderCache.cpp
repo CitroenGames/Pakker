@@ -39,7 +39,13 @@ void PakReader::SetCacheOptions(const PakCacheOptions& options)
     // so drop it rather than leak it.
     const size_t previousShards = ActiveShardCount(CacheOptions());
 
-    cacheOptionsOwner_ = std::make_shared<const PakCacheOptions>(options);
+    // Disabled native policy has no retained directory or decoded cache backing.
+    // Arbitrary cache policies keep their ordinary source behavior but cannot
+    // acquire a fabricated original-allocation closure from this narrow seam.
+    if (originalPolicy_ && (options.enabled || !options.persistentCacheDirectory.empty()))
+        originalPolicy_->mark_incomplete();
+    cacheOptionsOwner_ = std::allocate_shared<const PakCacheOptions>(
+        PakIssuedAllocator<PakCacheOptions>(originalPolicy_), options);
     cacheOptions_.store(cacheOptionsOwner_.get(), std::memory_order_release);
 
     if (ActiveShardCount(options) != previousShards) {
@@ -353,7 +359,7 @@ PakStatus PakReader::HashEntrySourceBytes(const PakFileInfo& entry,
     {
         std::lock_guard streamLock(streamMutex_);
         pakStream_.clear();
-        pakStream_.seekg(entry.offset, std::ios::beg);
+        pakStream_.seekg(static_cast<std::streamoff>(regionBase_ + entry.offset), std::ios::beg);
         if (!pakStream_) return PakStatus::IoError;
         pakStream_.read(reinterpret_cast<char*>(source.data()),
                         static_cast<std::streamsize>(source.size()));

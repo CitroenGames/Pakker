@@ -19,6 +19,9 @@ std::string GenericPathToUtf8(const std::filesystem::path& path);
 struct MappedFile {
     void* data = nullptr;
     uint64_t size = 0;
+    // Bytes between the start of the OS mapping and `data` when the caller exposes a sub-range of a larger
+    // mapped file (a pak stored inside a container such as an APK). UnmapFile releases the whole mapping.
+    uint64_t headSkip = 0;
 #ifndef PAK_NO_MMAP
 #ifdef _WIN32
     void* fileHandle = nullptr;

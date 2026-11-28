@@ -17,10 +17,12 @@
 #include <atomic>
 #include <cassert>
 #include <cstdint>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <map>
 #include <memory>
+#include <new>
 #include <random>
 #include <string_view>
 #include <thread>
@@ -1931,6 +1933,386 @@ static void ParallelFolderBuildMatchesSequential()
 
 
 // ---------------------------------------------------------------------------
+// Archives stored inside a larger file (PakOpenOptions::regionOffset/Size)
+// ---------------------------------------------------------------------------
+
+static std::vector<uint8_t> PatternBytes(size_t size, uint8_t seed)
+{
+    std::vector<uint8_t> bytes(size);
+    for (size_t i = 0; i < size; ++i) {
+        bytes[i] = static_cast<uint8_t>(seed + i * 31u + (i >> 9));
+    }
+    return bytes;
+}
+
+static void AppendBytes(std::vector<uint8_t>& image, const std::vector<uint8_t>& bytes)
+{
+    image.insert(image.end(), bytes.begin(), bytes.end());
+}
+
+static void WriteWholeFile(const fs::path& path, const std::vector<uint8_t>& bytes)
+{
+    std::ofstream stream(path, std::ios::binary | std::ios::trunc);
+    assert(stream);
+    stream.write(reinterpret_cast<const char*>(bytes.data()),
+                 static_cast<std::streamsize>(bytes.size()));
+    assert(stream);
+}
+
+static void RegionOpenReadsArchivesInsideContainer()
+{
+    fs::path root = TestRoot();
+
+    // Two archives with different layouts: one stored as-is (zero-copy views,
+    // range reads), one Zstd-chunked (parallel decode, decoded cache).
+    std::map<std::string, std::vector<uint8_t>> storedFiles;
+    storedFiles["a/small.bin"] = PatternBytes(100, 1);
+    storedFiles["a/medium.bin"] = PatternBytes(70000, 2);
+    storedFiles["b/empty.bin"] = {};
+    std::map<std::string, std::vector<uint8_t>> chunkedFiles;
+    chunkedFiles["big/chunked.bin"] = PatternBytes(6u * 1024u * 1024u + 123u, 3);
+    chunkedFiles["big/other.bin"] = PatternBytes(5000, 4);
+
+    const fs::path storedPak = root / "stored.pak";
+    const fs::path chunkedPak = root / "chunked.pak";
+    Pakker pakker;
+    PakOptions storedOptions;
+    storedOptions.alignment = 4096;
+    assert(pakker.CreatePak(storedPak.string(), storedFiles, storedOptions));
+    PakOptions chunkedOptions;
+    chunkedOptions.compression = PakCompression::Zstd;
+    chunkedOptions.compressionChunkSize = 64 * 1024;
+    assert(pakker.CreatePak(chunkedPak.string(), chunkedFiles, chunkedOptions));
+    const std::vector<uint8_t> storedBytes = ReadWholeFile(storedPak);
+    const std::vector<uint8_t> chunkedBytes = ReadWholeFile(chunkedPak);
+
+    // Container: an odd-sized prefix (not page aligned), the stored archive,
+    // an odd gap, the chunked archive, and a trailer -- the layout of
+    // uncompressed members inside a zip-style application package.
+    const uint64_t storedOffset = 4099;
+    std::vector<uint8_t> image = PatternBytes(static_cast<size_t>(storedOffset), 200);
+    AppendBytes(image, storedBytes);
+    AppendBytes(image, PatternBytes(777, 90));
+    const uint64_t chunkedOffset = image.size();
+    AppendBytes(image, chunkedBytes);
+    AppendBytes(image, PatternBytes(333, 17));
+    const fs::path container = root / "container.bin";
+    WriteWholeFile(container, image);
+
+    const auto checkArchive = [&](PakReader& reader,
+                                  const std::map<std::string, std::vector<uint8_t>>& files) {
+        assert(reader.GetFileCount() == files.size());
+        for (const auto& [name, expected] : files) {
+            PakFileHandle handle = reader.Find(name);
+            assert(handle);
+            std::vector<uint8_t> loaded;
+            assert(reader.Load(handle, loaded) == PakStatus::Ok);
+            assert(loaded == expected);
+            assert(reader.Prefetch(handle) == PakStatus::Ok);
+            assert(reader.VerifyEntry(handle) == PakStatus::Ok);
+        }
+        assert(!reader.Find("a/missing.bin"));
+        assert(reader.ListFiles().size() == files.size());
+    };
+
+    for (const bool explicitSize : {true, false}) {
+        PakReader reader;
+        reader.SetCacheOptions(TestCacheOptions(root));
+        PakOpenOptions open;
+        open.regionOffset = storedOffset;
+        // Without a size the region runs to the end of the container; the
+        // archive's own offsets still locate everything inside it.
+        open.regionSize = explicitSize ? storedBytes.size() : 0;
+        assert(reader.Open(container.string(), open));
+        checkArchive(reader, storedFiles);
+
+        PakFileHandle medium = reader.Find("a/medium.bin");
+        const std::vector<uint8_t>& mediumBytes = storedFiles["a/medium.bin"];
+        std::vector<uint8_t> slice(1000);
+        uint64_t written = 0;
+        assert(reader.ReadRange(medium, 4097, slice, &written) == PakStatus::Ok);
+        assert(written == slice.size());
+        assert(std::equal(slice.begin(), slice.end(), mediumBytes.begin() + 4097));
+        if (reader.IsMapped()) {
+            PakView view;
+            assert(reader.View(medium, view) == PakStatus::Ok);
+            assert(view.mapped && view.size == mediumBytes.size());
+            assert(std::memcmp(view.data, mediumBytes.data(), mediumBytes.size()) == 0);
+        }
+        // A range past the entry is rejected even though the container has
+        // bytes there.
+        assert(reader.ReadRange(medium, mediumBytes.size() + 1, slice, &written) != PakStatus::Ok);
+    }
+
+    {
+        PakReader reader;
+        reader.SetCacheOptions(TestCacheOptions(root));
+        PakOpenOptions open;
+        open.regionOffset = chunkedOffset;
+        open.regionSize = chunkedBytes.size();
+        open.decodeThreads = 4;
+        assert(reader.Open(container.string(), open));
+        checkArchive(reader, chunkedFiles);
+        reader.Close();
+
+        // Reopen: the decoded entries come back from the persistent cache,
+        // keyed to this region, and still match.
+        assert(reader.Open(container.string(), open));
+        assert(reader.ReadFile("big/other.bin") == chunkedFiles["big/other.bin"]);
+        assert(reader.GetCacheStats().persistentHits >= 1);
+        assert(reader.ClearPersistentCache());
+    }
+
+    {
+        // Both archives mounted from the same container at once.
+        PakMount mount;
+        PakOpenOptions storedOpen;
+        storedOpen.regionOffset = storedOffset;
+        storedOpen.regionSize = storedBytes.size();
+        PakOpenOptions chunkedOpen;
+        chunkedOpen.regionOffset = chunkedOffset;
+        chunkedOpen.regionSize = chunkedBytes.size();
+        auto storedReader = std::make_shared<PakReader>();
+        auto chunkedReader = std::make_shared<PakReader>();
+        assert(storedReader->Open(container.string(), storedOpen));
+        assert(chunkedReader->Open(container.string(), chunkedOpen));
+        assert(mount.MountReader(storedReader));
+        assert(mount.MountReader(chunkedReader));
+        assert(mount.ReadFile("a/small.bin") == storedFiles["a/small.bin"]);
+        assert(mount.ReadFile("big/chunked.bin") == chunkedFiles["big/chunked.bin"]);
+    }
+
+    {
+        // A plain open of a standalone archive is unchanged.
+        PakReader reader;
+        assert(reader.Open(storedPak.string()));
+        checkArchive(reader, storedFiles);
+    }
+}
+
+static void RegionOpenRejectsBadRegions()
+{
+    fs::path root = TestRoot();
+    std::map<std::string, std::vector<uint8_t>> files;
+    files["file.bin"] = PatternBytes(5000, 9);
+    const fs::path pak = root / "region.pak";
+    Pakker pakker;
+    assert(pakker.CreatePak(pak.string(), files, PakOptions{}));
+    const std::vector<uint8_t> pakBytes = ReadWholeFile(pak);
+
+    const uint64_t prefix = 512;
+    std::vector<uint8_t> image = PatternBytes(static_cast<size_t>(prefix), 1);
+    AppendBytes(image, pakBytes);
+    AppendBytes(image, PatternBytes(64, 2));
+    const fs::path container = root / "container.bin";
+    WriteWholeFile(container, image);
+    const uint64_t containerSize = image.size();
+
+    const auto opens = [&](uint64_t offset, uint64_t size) {
+        PakReader reader;
+        PakOpenOptions open;
+        open.regionOffset = offset;
+        open.regionSize = size;
+        return reader.Open(container.string(), open);
+    };
+
+    assert(opens(prefix, pakBytes.size()));
+    assert(opens(prefix, 0));
+    assert(!opens(prefix - 1, 0));                        // not at the archive's magic
+    assert(!opens(prefix + 1, 0));
+    assert(!opens(prefix, containerSize - prefix + 1));   // runs past the end of the file
+    assert(!opens(containerSize, 0));                     // empty region
+    assert(!opens(containerSize + 1, 0));                 // starts past the end
+    assert(!opens(prefix, pakBytes.size() - 1));          // cuts off the archive's tail
+    assert(!opens(UINT64_MAX, 1));
+    assert(!opens(prefix, UINT64_MAX));
+
+    // A failed region open leaves the reader reusable.
+    PakReader reader;
+    PakOpenOptions bad;
+    bad.regionOffset = containerSize + 1;
+    assert(!reader.Open(container.string(), bad));
+    assert(!reader.IsOpen());
+    assert(reader.Open(pak.string()));
+    assert(reader.ReadFile("file.bin") == files["file.bin"]);
+}
+
+// ---------------------------------------------------------------------------
+// Streaming hash and streamed folder entries
+// ---------------------------------------------------------------------------
+
+static void HashStateMatchesHashBytesFast()
+{
+    // Reference XXH64 (seed 0) values of "" and "abc".
+    PakInternal::PakHashState empty;
+    assert(empty.Digest() == 0xef46db3751d8e999ull);
+    assert(PakInternal::HashBytesFast(nullptr, 0) == 0xef46db3751d8e999ull);
+    PakInternal::PakHashState abc;
+    abc.Update("abc", 3);
+    assert(abc.Digest() == 0x44bc2cf5ad770999ull);
+    assert(PakInternal::HashBytesFast("abc", 3) == 0x44bc2cf5ad770999ull);
+
+    for (const size_t total : {size_t{0}, size_t{1}, size_t{31}, size_t{32}, size_t{33},
+                               size_t{64}, size_t{65}, size_t{(1u << 20) - 1}, size_t{(1u << 20) + 1}}) {
+        const std::vector<uint8_t> data = PatternBytes(total, 5);
+        const uint64_t whole = PakInternal::HashBytesFast(data.data(), data.size());
+        for (const size_t piece : {size_t{1}, size_t{7}, size_t{32}, size_t{33}, size_t{4096}}) {
+            PakInternal::PakHashState state;
+            for (size_t offset = 0; offset < total; offset += piece) {
+                state.Update(data.data() + offset, (std::min)(piece, total - offset));
+            }
+            assert(state.Digest() == whole);
+        }
+        PakInternal::PakHashState reused;
+        reused.Update(data.data(), total / 2);
+        reused.Reset();
+        reused.Update(data.data(), total);
+        assert(reused.Digest() == whole);
+    }
+}
+
+static void StreamedFolderEntriesMatchBatch()
+{
+    fs::path root = TestRoot();
+    fs::path contentRoot = root / "content";
+    const std::pair<const char*, size_t> layout[] = {
+        {"a/empty.bin", 0}, {"a/tiny.bin", 10}, {"a/small.bin", 5000},
+        {"b/middle.bin", 300000}, {"b/block.bin", (1u << 20) + 3},
+        {"c/large.bin", (2u << 20) + 17}, {"c/last.bin", 4097},
+    };
+    std::map<std::string, std::vector<uint8_t>> expected;
+    uint8_t seed = 7;
+    for (const auto& [name, size] : layout) {
+        fs::path path = contentRoot / name;
+        fs::create_directories(path.parent_path());
+        expected[name] = PatternBytes(size, seed++);
+        WriteWholeFile(path, expected[name]);
+    }
+
+    Pakker pakker;
+    const auto build = [&](const char* name, const PakOptions& options) {
+        const fs::path out = root / name;
+        assert(pakker.CreatePakFromFolder(out.string(), contentRoot.string(), options));
+        return ReadWholeFile(out);
+    };
+
+    // Entries above streamEntriesAbove are copied block by block instead of
+    // joining an in-memory batch; the archive must be byte-identical.
+    for (const uint32_t alignment : {1u, 16u, 4096u}) {
+        PakOptions batch;
+        batch.alignment = alignment;
+        batch.workerThreads = 2;
+        const std::vector<uint8_t> reference = build("batch.pak", batch);
+        for (const uint64_t threshold : {uint64_t{0}, uint64_t{4096}, uint64_t{1u << 20}}) {
+            PakOptions streamed = batch;
+            streamed.streamEntriesAbove = threshold;
+            assert(build("streamed.pak", streamed) == reference);
+        }
+    }
+
+    {
+        PakOptions streamed;
+        streamed.alignment = 4096;
+        streamed.streamEntriesAbove = 0;
+        (void)build("streamed.pak", streamed);
+        PakReader reader;
+        assert(reader.Open((root / "streamed.pak").string()));
+        for (const auto& [name, contents] : expected) {
+            PakFileHandle handle = reader.Find(name);
+            assert(handle);
+            std::vector<uint8_t> loaded;
+            assert(reader.Load(handle, loaded) == PakStatus::Ok);
+            assert(loaded == contents);
+            assert(reader.VerifyEntry(handle) == PakStatus::Ok);
+        }
+    }
+
+    {
+        // Compressed builds ignore the threshold: every entry is batched.
+        PakOptions compressed;
+        compressed.compression = PakCompression::LZ4;
+        compressed.workerThreads = 2;
+        const std::vector<uint8_t> reference = build("batch_lz4.pak", compressed);
+        compressed.streamEntriesAbove = 0;
+        assert(build("streamed_lz4.pak", compressed) == reference);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Caller-supplied allocation policy
+// ---------------------------------------------------------------------------
+
+class CountingAllocationPolicy final : public PakIssuedAllocationPolicy {
+public:
+    void* allocate_original(std::size_t bytes, std::size_t alignment) override
+    {
+        ++allocations;
+        liveBytes += static_cast<int64_t>(bytes);
+        return ::operator new(bytes, std::align_val_t(alignment));
+    }
+    void free_original(void* pointer, std::size_t bytes, std::size_t alignment) noexcept override
+    {
+        ++frees;
+        liveBytes -= static_cast<int64_t>(bytes);
+        ::operator delete(pointer, std::align_val_t(alignment));
+    }
+    void mark_incomplete() noexcept override { incomplete = true; }
+
+    std::atomic<uint64_t> allocations{0};
+    std::atomic<uint64_t> frees{0};
+    std::atomic<int64_t> liveBytes{0};
+    std::atomic<bool> incomplete{false};
+};
+
+static void ReaderAllocationPolicyServesReaderAllocations()
+{
+    fs::path root = TestRoot();
+    std::map<std::string, std::vector<uint8_t>> files;
+    for (int i = 0; i < 64; ++i) {
+        files["dir/file_" + std::to_string(i) + ".bin"] =
+            PatternBytes(static_cast<size_t>(100 + i), static_cast<uint8_t>(i));
+    }
+    const fs::path pak = root / "policy.pak";
+    Pakker pakker;
+    assert(pakker.CreatePak(pak.string(), files, PakOptions{}));
+
+    auto policy = std::make_shared<CountingAllocationPolicy>();
+    {
+        PakReader reader("", policy);
+        PakCacheOptions noCache;
+        noCache.enabled = false;
+        reader.SetCacheOptions(noCache);
+        assert(!policy->incomplete);
+        assert(reader.Open(pak.string()));
+        assert(policy->allocations > 0);
+        assert(policy->liveBytes > 0);
+        // The file table, lookup, snapshot and mapping guard all come from
+        // the policy; only the stream fallback leaves it incomplete.
+        assert(policy->incomplete == !reader.IsMapped());
+        for (const auto& [name, contents] : files) {
+            assert(reader.ReadFile(name) == contents);
+        }
+
+        PakReader moved(std::move(reader));
+        assert(moved.ReadFile("dir/file_3.bin") == files["dir/file_3.bin"]);
+    }
+    // Everything the readers drew from the policy went back to it.
+    assert(policy->liveBytes == 0);
+    assert(policy->allocations == policy->frees);
+
+    // Enabling a decoded cache: its storage is not drawn from the policy, so
+    // the policy is told its view is incomplete.
+    auto cached = std::make_shared<CountingAllocationPolicy>();
+    {
+        PakReader reader("", cached);
+        reader.SetCacheOptions(TestCacheOptions(root));
+        assert(cached->incomplete);
+        assert(reader.Open(pak.string()));
+    }
+    assert(cached->liveBytes == 0);
+}
+
+// ---------------------------------------------------------------------------
 // Chunked compressed entries
 // ---------------------------------------------------------------------------
 
@@ -3426,6 +3808,11 @@ int main()
     PathHashIsStableAndCaseSensitive();
     ParallelBuildMatchesSequentialByteForByte();
     ParallelFolderBuildMatchesSequential();
+    RegionOpenReadsArchivesInsideContainer();
+    RegionOpenRejectsBadRegions();
+    HashStateMatchesHashBytesFast();
+    StreamedFolderEntriesMatchBatch();
+    ReaderAllocationPolicyServesReaderAllocations();
     ChunkedEntriesRoundTripAndReportChunkSize();
     ChunkedReadRangeMatchesFullRead();
     UnchunkedCompressedReadRangeStillUnsupported();

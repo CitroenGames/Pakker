@@ -21,6 +21,8 @@
 #include "Pak.h"
 #include "PakInternal.h"
 
+// The streaming state is declared opaque by default; its definition is needed here only to size the buffer in PakHashState.
+#define XXH_STATIC_LINKING_ONLY
 #include "vendor/zstd/common/xxhash.h"
 
 uint64_t PakPathHash(std::string_view path) noexcept
@@ -34,5 +36,21 @@ uint64_t HashBytesFast(const void* data, size_t size) noexcept
 {
     return static_cast<uint64_t>(XXH64(data, size, 0));
 }
+
+static_assert(sizeof(XXH64_state_t) <= sizeof(PakHashState), "PakHashState::state_ must hold an XXH64 state");
+static_assert(alignof(XXH64_state_t) <= 8, "PakHashState::state_ must be aligned for an XXH64 state");
+
+namespace {
+XXH64_state_t* StateOf(unsigned char* storage) noexcept { return reinterpret_cast<XXH64_state_t*>(storage); }
+const XXH64_state_t* StateOf(const unsigned char* storage) noexcept { return reinterpret_cast<const XXH64_state_t*>(storage); }
+} // namespace
+
+PakHashState::PakHashState() noexcept { Reset(); }
+
+void PakHashState::Reset() noexcept { (void)XXH64_reset(StateOf(state_), 0); }
+
+void PakHashState::Update(const void* data, size_t size) noexcept { (void)XXH64_update(StateOf(state_), data, size); }
+
+uint64_t PakHashState::Digest() const noexcept { return static_cast<uint64_t>(XXH64_digest(StateOf(state_))); }
 
 } // namespace PakInternal

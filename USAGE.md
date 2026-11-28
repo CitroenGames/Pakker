@@ -167,6 +167,29 @@ reader object. When the count reaches zero, Pakker rebuilds the merged index.
 That structural change invalidates previously resolved `PakMountHandle`
 values, which carry a generation so stale use returns `InvalidHandle`.
 
+### Archives stored inside another file
+
+A pak does not have to be a file of its own. `PakOpenOptions::regionOffset`
+and `regionSize` open an archive that sits at a byte range of a larger file --
+an uncompressed member of an application package (an Android APK asset, a
+zip-style bundle), or several archives concatenated into one blob -- in place,
+without extracting it:
+
+```cpp
+PakOpenOptions open;
+open.regionOffset = memberOffset;   // where the pak starts in the container
+open.regionSize = memberSize;       // 0 = to the end of the container
+reader.Open("game.apk", open);
+```
+
+Every offset inside the archive is relative to `regionOffset`, so the archive
+bytes are exactly what `CreatePak()` wrote. Nothing changes on the read side:
+the container is mapped once and only the region is exposed, `View()` still
+returns zero-copy views, and the streaming fallback seeks relative to the
+region. The region must lie inside the file; reads are bounds-checked against
+the region, not the container. The persistent decoded cache keys on the region
+offset too, so two archives inside one container never share cache entries.
+
 ### Partial reads for large assets
 
 `PakReader::ReadRange()` reads a slice of an entry's decoded content without
@@ -254,6 +277,14 @@ on 64 MiB across 360 entries on a 32-thread machine:
 Memory is bounded by batching: only one batch of entries is resident at a
 time, capped by both entry count and total bytes, so a handful of very large
 assets cannot balloon the working set.
+
+`CreatePakFromFolder()` goes one step further for entries stored as-is
+(`compression = None`, no encryption key): an entry larger than
+`PakOptions::streamEntriesAbove` (default 128 MiB, the batch byte cap) is copied
+from its file into the archive in 1 MiB blocks and hashed as it goes, so peak
+memory stays bounded however large a single asset is. The archive is
+byte-identical to what the batch path writes. Compressed or encrypted entries
+always take the batch path.
 
 ### Scatter reads
 
@@ -351,6 +382,31 @@ defeat that zero-copy guarantee the same way decoded caching deliberately
 skips `View()` (see Caching below). Callers needing an integrity guarantee
 for `View()`-eligible content should call `VerifyEntry()` once (e.g. at
 startup) rather than relying on `View()`'s pointer directly.
+
+### Allocation policy (optional)
+
+`PakReader` accepts a `std::shared_ptr<PakIssuedAllocationPolicy>` as its
+second constructor argument (declared in `PakIssuedAllocator.hpp`). When
+present, the reader's long-lived bookkeeping -- the runtime file table, lookup
+slots, name blob, open snapshot, mapping guard, archive path and key strings,
+and cache options -- is allocated through the policy instead of the global
+heap, so an engine can account it against its own budgets:
+
+```cpp
+class MyPolicy final : public PakIssuedAllocationPolicy {
+    void* allocate_original(std::size_t bytes, std::size_t alignment) override;
+    void free_original(void* p, std::size_t bytes, std::size_t alignment) noexcept override;
+    void mark_incomplete() noexcept override;   // see below
+};
+PakReader reader("", std::make_shared<MyPolicy>());
+```
+
+The policy is kept alive by every allocation it served. `mark_incomplete()` is
+called when the reader will also hold memory the policy does not see: when the
+archive falls back to streaming (no mapping) or when decoded caching is
+enabled through `SetCacheOptions()`. Payload buffers handed to the caller
+(`Load()` vectors, `LoadFile()`, owned `PakSpan`s) never come from the policy.
+Without a policy the reader uses `std::allocator`, exactly as before.
 
 ### Logging
 
@@ -538,6 +594,7 @@ read from disk has no mapping to back that contract.
 | `alignment` | `uint32_t` | `16` | Data alignment in bytes (must be power of 2) |
 | `workerThreads` | `uint32_t` | `0` | Threads used to compress, encrypt and hash entries. `0` means one per hardware thread; `1` forces a sequential pipeline. Output is byte-identical regardless |
 | `compressionChunkSize` | `uint32_t` | `0` | Split compressed entries into independently-decodable blocks of this many uncompressed bytes. `0` disables chunking; otherwise a power of two between 4 KiB and 16 MiB |
+| `streamEntriesAbove` | `uint64_t` | `128 MiB` | `CreatePakFromFolder()` copies stored-as-is entries larger than this straight from disk in 1 MiB blocks instead of batching them in memory. Output is byte-identical; compressed or encrypted builds ignore it |
 
 ### PakOpenOptions
 
@@ -548,6 +605,8 @@ read from disk has no mapping to back that contract.
 | `maxEntries` | `uint64_t` | `8000000` | Maximum table entries accepted before allocation; the format ceiling also applies |
 | `maxMetadataBytes` | `uint64_t` | `UINT64_MAX` | Maximum charged metadata element storage: records, runtime info, full name blob, and actual power-of-two lookup slots |
 | `maxEntryDecodedBytes` | `uint64_t` | `UINT64_MAX` | Maximum declared decoded bytes per entry; opening rejects excess sizes and `Load()` checks before resizing |
+| `regionOffset` | `uint64_t` | `0` | Byte offset of the archive inside the opened file, for a pak stored inside a larger container. All archive offsets are relative to it |
+| `regionSize` | `uint64_t` | `0` | Length of the archive region; `0` runs to the end of the file. A region outside the file fails `Open()` |
 | `decodeThreads` | `uint32_t` | `0` | Maximum threads used to decode one large read of a chunked entry. Reads covering a few MiB or more split their blocks across short-lived workers, each given at least 1 MiB of output; smaller reads always decode on the calling thread. `0` means hardware concurrency; `1` disables it (use that when the engine already decodes from its own saturated worker pool) |
 
 All budgets treat zero as a real limit. Empty archives fit zero entries and zero

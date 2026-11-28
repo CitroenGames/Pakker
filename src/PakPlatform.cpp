@@ -33,7 +33,10 @@ namespace PakPlatform {
 
 std::filesystem::path PathFromUtf8(std::string_view path)
 {
-    return std::filesystem::u8path(path.begin(), path.end());
+    // u8path() is deprecated in C++20; constructing from a char8_t view is the
+    // replacement and decodes the bytes as UTF-8 on every platform.
+    return std::filesystem::path(std::u8string_view(
+        reinterpret_cast<const char8_t*>(path.data()), path.size()));
 }
 
 std::string PathToUtf8(const std::filesystem::path& path)
@@ -95,7 +98,7 @@ MappedFile MapFileReadOnly(const char* path)
 void UnmapFile(MappedFile& mf)
 {
     if (mf.data) {
-        UnmapViewOfFile(mf.data);
+        UnmapViewOfFile(static_cast<char*>(mf.data) - mf.headSkip);
         mf.data = nullptr;
     }
     if (mf.mappingHandle) {
@@ -107,6 +110,7 @@ void UnmapFile(MappedFile& mf)
         mf.fileHandle = nullptr;
     }
     mf.size = 0;
+    mf.headSkip = 0;
 }
 
 bool PrefetchMappedRange(const MappedFile& mf, uint64_t offset, uint64_t size)
@@ -151,7 +155,7 @@ MappedFile MapFileReadOnly(const char* path)
 void UnmapFile(MappedFile& mf)
 {
     if (mf.data) {
-        munmap(mf.data, static_cast<size_t>(mf.size));
+        munmap(static_cast<char*>(mf.data) - mf.headSkip, static_cast<size_t>(mf.size + mf.headSkip));
         mf.data = nullptr;
     }
     if (mf.fd >= 0) {
@@ -159,6 +163,7 @@ void UnmapFile(MappedFile& mf)
         mf.fd = -1;
     }
     mf.size = 0;
+    mf.headSkip = 0;
 }
 
 bool PrefetchMappedRange(const MappedFile& mf, uint64_t offset, uint64_t size)
@@ -169,12 +174,15 @@ bool PrefetchMappedRange(const MappedFile& mf, uint64_t offset, uint64_t size)
     long pageSize = sysconf(_SC_PAGESIZE);
     if (pageSize <= 0) return true;
 
+    // Page alignment is relative to the OS mapping, which starts headSkip
+    // bytes before `data` when only a sub-range of the file is exposed.
     uint64_t page = static_cast<uint64_t>(pageSize);
-    uint64_t alignedOffset = offset & ~(page - 1);
-    uint64_t adjust = offset - alignedOffset;
+    uint64_t mappedOffset = mf.headSkip + offset;
+    uint64_t alignedOffset = mappedOffset & ~(page - 1);
+    uint64_t adjust = mappedOffset - alignedOffset;
     uint64_t adjustedSize = size + adjust;
 
-    const char* base = static_cast<const char*>(mf.data);
+    const char* base = static_cast<const char*>(mf.data) - mf.headSkip;
     void* address = const_cast<char*>(base + alignedOffset);
     return madvise(address, static_cast<size_t>(adjustedSize), MADV_WILLNEED) == 0;
 }
@@ -201,12 +209,15 @@ void ReleaseMappedRange(const MappedFile& mf, uint64_t offset, uint64_t size)
     if (!mf.data || offset > mf.size || size > mf.size - offset) return;
 
     // Only whole pages inside the range, so neighbouring data stays resident.
+    // Pages are counted from the OS mapping, which starts headSkip bytes
+    // before `data` when only a sub-range of the file is exposed.
     static const uint64_t page = PageSize();
-    const uint64_t begin = (offset + page - 1) & ~(page - 1);
-    const uint64_t end = (offset + size) & ~(page - 1);
+    const uint64_t mappedOffset = mf.headSkip + offset;
+    const uint64_t begin = (mappedOffset + page - 1) & ~(page - 1);
+    const uint64_t end = (mappedOffset + size) & ~(page - 1);
     if (end <= begin) return;
 
-    char* address = static_cast<char*>(mf.data) + begin;
+    char* address = static_cast<char*>(mf.data) - mf.headSkip + begin;
     const size_t length = static_cast<size_t>(end - begin);
 #ifdef _WIN32
     // VirtualUnlock on pages that were never locked removes them from the

@@ -32,6 +32,7 @@ and the complete API.
 - O(1) path and precomputed-hash lookup
 - LZ4 and Zstd compression, including independently decodable chunks
 - Layered base, patch, DLC, and language archives
+- Archives read in place from inside a larger file, such as an APK asset
 - Parallel archive creation and thread-safe runtime reads
 - Batched prefetch-aware reads and bounded decoded caches
 - Multithreaded decoding of large chunked reads
