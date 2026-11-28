@@ -367,6 +367,29 @@ int main()
 
             std::cout << "    chunk size: " << (info ? info->chunkSize : 0) << " bytes\n";
         }
+
+        // Loading the whole chunked asset: blocks decoded on the calling
+        // thread only, then split across worker threads.
+        for (uint32_t threads : {1u, 0u}) {
+            PakReader reader;
+            PakOpenOptions openOptions;
+            openOptions.decodeThreads = threads;
+            reader.Open(chunkedPath.string(), openOptions);
+            PakCacheOptions cacheOptions;
+            cacheOptions.enabled = false;
+            reader.SetCacheOptions(cacheOptions);
+            PakFileHandle handle = reader.Find(name);
+
+            std::vector<uint8_t> full;
+            Latencies latencies;
+            for (size_t r = 0; r < 8; ++r) {
+                auto start = Clock::now();
+                reader.Load(handle, full);
+                latencies.Add(Clock::now() - start);
+            }
+            PrintLatencies(threads == 1 ? "zstd chunked full, 1 thread"
+                                        : "zstd chunked full, parallel", latencies);
+        }
     }
 
     // -----------------------------------------------------------------

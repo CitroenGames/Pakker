@@ -54,10 +54,14 @@ PakStatus ParseChunkTable(const uint8_t* payload, uint64_t payloadSize,
 // Decodes [rangeOffset, rangeOffset+rangeSize) of a chunked entry into `dst`,
 // touching only the chunks that range actually covers. `scratch` is reused
 // across chunks so a range read does not allocate per block.
+//
+// Ranges of a few MiB or more are split across up to `maxThreads` threads
+// (0 = hardware concurrency, 1 = always decode on the calling thread); see
+// PakOpenOptions::decodeThreads.
 PakStatus DecompressChunkedRange(uint8_t flags, const uint8_t* payload, uint64_t payloadSize,
                                  uint64_t originalSize, uint64_t rangeOffset,
                                  uint8_t* dst, uint64_t rangeSize,
-                                 std::vector<uint8_t>& scratch);
+                                 std::vector<uint8_t>& scratch, uint32_t maxThreads = 1);
 
 // Decompresses `src` (srcSize on-disk bytes, whose method is encoded in
 // `flags`) into the caller-provided `dst` buffer, which must be exactly

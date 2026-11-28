@@ -206,7 +206,10 @@ pakker.CreatePak("streaming.pak", files, opts);
 ```
 
 Only entries larger than the chunk size are chunked, so small assets are
-unaffected. `PakFileInfo::chunkSize` reports the block size of an entry
+unaffected. Because blocks are independent, a large `Load()`, `Read()`, or
+`ReadRange()` of a chunked entry also decodes its blocks on several threads at
+once (see `PakOpenOptions::decodeThreads`), so chunking speeds up whole-asset
+loads too, not just partial reads. `PakFileInfo::chunkSize` reports the block size of an entry
 (`0` when it is not chunked), which lets a streamer align its requests to
 block boundaries and avoid decoding a block twice.
 
@@ -545,6 +548,7 @@ read from disk has no mapping to back that contract.
 | `maxEntries` | `uint64_t` | `8000000` | Maximum table entries accepted before allocation; the format ceiling also applies |
 | `maxMetadataBytes` | `uint64_t` | `UINT64_MAX` | Maximum charged metadata element storage: records, runtime info, full name blob, and actual power-of-two lookup slots |
 | `maxEntryDecodedBytes` | `uint64_t` | `UINT64_MAX` | Maximum declared decoded bytes per entry; opening rejects excess sizes and `Load()` checks before resizing |
+| `decodeThreads` | `uint32_t` | `0` | Maximum threads used to decode one large read of a chunked entry. Reads covering a few MiB or more split their blocks across short-lived workers, each given at least 1 MiB of output; smaller reads always decode on the calling thread. `0` means hardware concurrency; `1` disables it (use that when the engine already decodes from its own saturated worker pool) |
 
 All budgets treat zero as a real limit. Empty archives fit zero entries and zero
 metadata bytes. Metadata charging sums `count * sizeof(PakEntryRecord)`,

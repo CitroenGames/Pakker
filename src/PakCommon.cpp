@@ -112,6 +112,21 @@ bool ReadPakHeader(std::istream& stream, PakHeader& header)
         Log(PakLogLevel::Error, "ReadPakHeader: Failed to read PAK header.");
         return false;
     }
+    return ValidatePakHeader(header);
+}
+
+bool ReadPakHeader(const void* data, uint64_t size, PakHeader& header)
+{
+    if (!data || size < sizeof(header)) {
+        Log(PakLogLevel::Error, "ReadPakHeader: Failed to read PAK header.");
+        return false;
+    }
+    std::memcpy(&header, data, sizeof(header));
+    return ValidatePakHeader(header);
+}
+
+bool ValidatePakHeader(const PakHeader& header)
+{
     if (std::memcmp(header.magic, PAK_MAGIC.data(), 4) != 0) {
         Log(PakLogLevel::Error, "ReadPakHeader: Invalid magic number.");
         return false;

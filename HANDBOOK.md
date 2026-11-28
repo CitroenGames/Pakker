@@ -123,6 +123,24 @@ copied mechanically:
   lets the OS page index/data on demand, while `ReadBatch()` coalesces prefetch
   ranges. Duplicating XPAK's private index buffers would add memory and copying
   without preserving its storage model.
+- XPAK/fastfile loading opens a pack once and hands the same loader, read-ahead
+  already in flight, from header validation to the real load. `Open()` does the
+  equivalent for a mapping: it maps first and parses the header, record table
+  and name blob in place, with one prefetch hint covering the whole metadata
+  region. There is no metadata stream, no bulk copy, and no close-and-reopen.
+  With names resident, `PakFileInfo::filename` views point into the mapping.
+  The record pages, and the name pages when `loadNames=false`, are then
+  released from the working set, since nothing reads them again.
+- XPAK queues a decompression job on the worker pool for each finished 1 MB
+  read and decodes block by block into final destinations. Pakker's chunked
+  entries have the same independent-block property, so a large chunked read
+  splits its blocks across worker threads that write straight into the caller's
+  buffer (`PakOpenOptions::decodeThreads`, at least 1 MiB of output per
+  worker). On large tables, `Open()` validation is split across threads the
+  same way.
+- Decoders keep per-thread state rather than rebuilding it per request. Zstd
+  decodes reuse one thread-local `ZSTD_DCtx`; a fresh context per call cost
+  more than decoding a 4 KiB entry.
 - XPAK supports list-driven multivolume packs. Pakker's independent archive
   layers cover patch/DLC composition; a manifest API remains a useful future
   convenience if projects need one logical mount operation for many volumes.
@@ -280,16 +298,19 @@ bytes are never copied merely to hand them to the encoder.
 
 `PakReader::Open()` is the setup boundary:
 
-1. Open the archive and read the header.
-2. Compute an archive fingerprint used by the decoded persistent cache.
-3. Read and validate the file table.
-4. Build an immutable runtime table:
-   - `entries` for internal reads.
-   - `infos` for public metadata.
-   - `indexByName` for O(1) lookup.
-5. Try to map the whole archive read-only.
-6. If mapping fails, reopen the file for serialized ifstream reads.
-7. Resolve the persistent cache directory.
+1. Map the whole archive read-only. If that fails, open it as a stream for
+   serialized ifstream reads instead.
+2. Read the header (from the mapping, or from the stream).
+3. Compute an archive fingerprint used by the decoded persistent cache.
+4. Bounds-check the metadata layout and budgets, then prefetch the record
+   table and name blob with one hint (mapped path).
+5. Validate every record and name, filling `infos`. Records and names are read
+   in place on the mapped path and from two bulk reads when streaming. Tables
+   of 16k or more entries are validated in parallel slices; the earliest bad
+   record still decides the diagnostic.
+6. Build the open-addressing `lookup` table over the stored path hashes.
+7. Release metadata pages that will not be read again (mapped path).
+8. Resolve the persistent cache directory and publish the snapshot.
 
 `Find()` and `Resolve()` use the cached table and return cheap handles. Runtime
 engine code should resolve paths once, store `PakFileHandle`, and avoid repeated

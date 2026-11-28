@@ -181,9 +181,47 @@ bool PrefetchMappedRange(const MappedFile& mf, uint64_t offset, uint64_t size)
 
 #endif // _WIN32
 
+#ifdef _WIN32
+static uint64_t PageSize()
+{
+    SYSTEM_INFO info{};
+    GetSystemInfo(&info);
+    return info.dwPageSize ? info.dwPageSize : 4096;
+}
+#else
+static uint64_t PageSize()
+{
+    long pageSize = sysconf(_SC_PAGESIZE);
+    return pageSize > 0 ? static_cast<uint64_t>(pageSize) : 4096;
+}
+#endif
+
+void ReleaseMappedRange(const MappedFile& mf, uint64_t offset, uint64_t size)
+{
+    if (!mf.data || offset > mf.size || size > mf.size - offset) return;
+
+    // Only whole pages inside the range, so neighbouring data stays resident.
+    static const uint64_t page = PageSize();
+    const uint64_t begin = (offset + page - 1) & ~(page - 1);
+    const uint64_t end = (offset + size) & ~(page - 1);
+    if (end <= begin) return;
+
+    char* address = static_cast<char*>(mf.data) + begin;
+    const size_t length = static_cast<size_t>(end - begin);
+#ifdef _WIN32
+    // VirtualUnlock on pages that were never locked removes them from the
+    // working set; it then reports ERROR_NOT_LOCKED, which is expected here.
+    VirtualUnlock(address, length);
+#else
+    // A clean page of a read-only file mapping is simply re-read on next use.
+    madvise(address, length, MADV_DONTNEED);
+#endif
+}
+
 #else // PAK_NO_MMAP
 
 MappedFile MapFileReadOnly(const char*) { return {}; }
+void ReleaseMappedRange(const MappedFile&, uint64_t, uint64_t) {}
 void UnmapFile(MappedFile& mf) { mf = {}; }
 bool PrefetchMappedRange(const MappedFile&, uint64_t, uint64_t) { return false; }
 

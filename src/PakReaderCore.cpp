@@ -8,6 +8,9 @@
 #include <cstring>
 #include <new>
 #include <stdexcept>
+#include <array>
+#include <system_error>
+#include <thread>
 
 namespace fs = std::filesystem;
 
@@ -24,6 +27,37 @@ static void EncryptDecryptSpan(std::span<uint8_t> data, const std::string& key,
         if (++keyIndex == keyLength) keyIndex = 0;
     }
 }
+
+// Characters a canonical entry name may never contain. A table lookup lets
+// Open() check each name in one pass instead of one scan per rule, which is
+// most of the per-entry validation cost on large archives.
+namespace {
+struct NameCharTable {
+    bool rejected[256] = {};
+    constexpr NameCharTable()
+    {
+        for (char c : std::string_view("\\<>:\"|?*")) rejected[static_cast<unsigned char>(c)] = true;
+        rejected[0] = true;
+    }
+};
+constexpr NameCharTable kNameChars{};
+
+// Same rule as the writer: relative, forward slashes only, no reserved
+// characters, no "..". Case and single dots are legal.
+bool IsCanonicalEntryName(std::string_view name) noexcept
+{
+    if (name.empty() || name.front() == '/') return false;
+    bool previousDot = false;
+    for (char ch : name) {
+        const auto c = static_cast<unsigned char>(ch);
+        if (kNameChars.rejected[c]) return false;
+        const bool dot = c == '.';
+        if (dot && previousDot) return false;
+        previousDot = dot;
+    }
+    return true;
+}
+} // namespace
 
 // Entry names are absent when an archive is opened without its name blob, so
 // diagnostics fall back to the path hash -- which is still enough to identify
@@ -163,20 +197,35 @@ bool PakReader::Open(const std::string& pakFilename, const PakOpenOptions& optio
     try {
         pakFilename_ = pakFilename;
 
-        pakStream_.open(PakPlatform::PathFromUtf8(pakFilename), std::ios::binary);
-        if (!pakStream_) {
-            Log(PakLogLevel::Error, "PakReader::Open: Unable to open pak file: " + pakFilename);
-            return false;
-        }
+        // Map first. On the mapped path the archive is opened exactly once and
+        // the header, record table and name blob are parsed in place: no
+        // stream, no bulk copy of the metadata, and no close-and-reopen to
+        // switch to the mapping afterwards. The stream is only the fallback
+        // for when mapping is unavailable.
+        auto guard = std::make_shared<PakInternal::MappedFileGuard>();
+        guard->mf = PakPlatform::MapFileReadOnly(pakFilename.c_str());
+        const auto* mapped = static_cast<const uint8_t*>(guard->mf.data);
+        const bool useMmap = mapped != nullptr;
+        if (!useMmap) guard.reset();
 
-        if (!ReadPakHeader(pakStream_, header_)) {
-            pakStream_.close();
-            return false;
+        uint64_t pakFileSize = 0;
+        if (useMmap) {
+            pakFileSize = guard->mf.size;
+            if (!ReadPakHeader(mapped, pakFileSize, header_)) return false;
+        } else {
+            pakStream_.open(PakPlatform::PathFromUtf8(pakFilename), std::ios::binary);
+            if (!pakStream_) {
+                Log(PakLogLevel::Error, "PakReader::Open: Unable to open pak file: " + pakFilename);
+                return false;
+            }
+            if (!ReadPakHeader(pakStream_, header_)) {
+                pakStream_.close();
+                return false;
+            }
+            pakStream_.seekg(0, std::ios::end);
+            pakFileSize = SafeStreamPos(pakStream_, pakStream_.tellg());
         }
         alignment_ = (header_.alignment > 0) ? header_.alignment : 1;
-
-        pakStream_.seekg(0, std::ios::end);
-        const uint64_t pakFileSize = SafeStreamPos(pakStream_, pakStream_.tellg());
 
         uint64_t fingerprint = FNV_OFFSET_BASIS;
         {
@@ -254,22 +303,44 @@ bool PakReader::Open(const std::string& pakFilename, const PakOpenOptions& optio
             return false;
         }
 
+        // Ask for the whole metadata region up front. On a cold open this turns
+        // a run of page faults across the table and names into one large read
+        // the OS can issue at once; on a warm open it is a single cheap call.
+        // Advisory only.
+        if (useMmap) {
+            const PakPlatform::PrefetchRange metadata[2] = {
+                {header_.fileTableOffset, recordBytes},
+                {header_.nameBlobOffset, header_.nameBlobSize},
+            };
+            PakPlatform::PrefetchMappedRanges(guard->mf, metadata, 2);
+        }
+
         auto snapshot = std::make_shared<ReadSnapshot>();
         snapshot->fileSize = pakFileSize;
         snapshot->archiveFingerprint = fingerprint;
         snapshot->verifyOnRead = options.verifyOnRead;
         snapshot->maxEntryDecodedBytes = options.maxEntryDecodedBytes;
+        snapshot->decodeThreads = options.decodeThreads;
 
         RuntimeTable& table = snapshot->table;
         table.pakFilename = pakFilename_;
         table.namesLoaded = options.loadNames;
 
-        // One bulk read for the records, one for the names. This is the whole
-        // reason the v7 table is fixed-size: no per-entry stream reads, no
-        // per-entry allocation, and the arrays below are the final runtime
-        // representation rather than an intermediate parse.
-        std::vector<PakEntryRecord> records(numFiles);
-        if (numFiles > 0) {
+        // Mapped: records and names are read where they lie. Streaming: one
+        // bulk read for the records and one for the names. Either way there
+        // are no per-entry reads or allocations -- the point of the
+        // fixed-size table.
+        const uint8_t* recordBase = nullptr;
+        const char* names = nullptr;
+        std::vector<PakEntryRecord> records;
+        if (useMmap) {
+            recordBase = mapped + header_.fileTableOffset;
+            if (header_.nameBlobSize > 0) {
+                names = reinterpret_cast<const char*>(mapped + header_.nameBlobOffset);
+            }
+        } else if (numFiles > 0) {
+            records.resize(numFiles);
+            recordBase = reinterpret_cast<const uint8_t*>(records.data());
             pakStream_.seekg(static_cast<std::streamoff>(header_.fileTableOffset), std::ios::beg);
             if (!pakStream_) {
                 Log(PakLogLevel::Error, "PakReader::Open: Failed to seek to file table.");
@@ -285,7 +356,7 @@ bool PakReader::Open(const std::string& pakFilename, const PakOpenOptions& optio
             }
         }
 
-        if (header_.nameBlobSize > 0) {
+        if (!useMmap && header_.nameBlobSize > 0) {
             table.nameBlob.resize(static_cast<size_t>(header_.nameBlobSize));
             pakStream_.seekg(static_cast<std::streamoff>(header_.nameBlobOffset), std::ios::beg);
             if (!pakStream_) {
@@ -300,81 +371,123 @@ bool PakReader::Open(const std::string& pakFilename, const PakOpenOptions& optio
                 pakStream_.close();
                 return false;
             }
+            names = table.nameBlob.data();
         }
 
         table.infos.resize(numFiles);
-        for (uint32_t i = 0; i < numFiles; ++i) {
-            const PakEntryRecord& record = records[i];
 
-            const uint64_t diskSize = record.compressedSize;
-            const uint8_t compressionFlags = record.flags &
-                (PAK_FLAG_LZ4_COMPRESSED | PAK_FLAG_ZSTD_COMPRESSED);
-            const bool chunked = PakInternal::IsChunked(record.flags);
-            if ((record.flags & ~(PAK_FLAG_LZ4_COMPRESSED | PAK_FLAG_ZSTD_COMPRESSED | PAK_FLAG_CHUNKED)) != 0 ||
-                compressionFlags == (PAK_FLAG_LZ4_COMPRESSED | PAK_FLAG_ZSTD_COMPRESSED) ||
-                (chunked && (compressionFlags == 0 || record.chunkSizeLog2 < 12 || record.chunkSizeLog2 > 24)) ||
-                (!chunked && record.chunkSizeLog2 != 0) ||
-                (compressionFlags == 0 && diskSize != record.originalSize) ||
-                (compressionFlags != 0 && (record.originalSize == 0 || diskSize == 0 ||
-                    record.originalSize > MAX_COMPRESSIBLE_ENTRY_SIZE || diskSize > MAX_COMPRESSIBLE_ENTRY_SIZE)) ||
-                record.originalSize > options.maxEntryDecodedBytes) {
-                Log(PakLogLevel::Error, "PakReader::Open: Invalid entry flags, sizes, or decoded-size budget.");
-                pakStream_.close();
-                return false;
-            }
-            if (record.offset > pakFileSize || diskSize > pakFileSize - record.offset) {
-                Log(PakLogLevel::Error, "PakReader::Open: Entry exceeds archive bounds.");
-                pakStream_.close();
-                return false;
-            }
-            if (record.offset < sizeof(PakHeader) ||
-                overlaps(record.offset, diskSize, header_.fileTableOffset, tableEnd) ||
-                overlaps(record.offset, diskSize, header_.nameBlobOffset, namesEnd)) {
-                Log(PakLogLevel::Error, "PakReader::Open: Entry overlaps archive metadata.");
-                pakStream_.close();
-                return false;
-            }
-            // Names are bounds-checked against the blob size from the header, so
-            // this holds whether or not the blob was actually loaded.
-            if (record.nameLength == 0 ||
-                record.nameOffset > header_.nameBlobSize ||
-                record.nameLength > header_.nameBlobSize - record.nameOffset) {
-                Log(PakLogLevel::Error, "PakReader::Open: Name range outside the name blob.");
-                pakStream_.close();
-                return false;
-            }
+        // Validates records [begin, end) and fills their infos. Returns the
+        // diagnostic for the first bad record (and its index), or nullptr.
+        // Touches nothing shared except its own slice of infos, so disjoint
+        // ranges can run concurrently.
+        const auto validateRange = [&](uint32_t begin, uint32_t end,
+                                       uint32_t& failedIndex) noexcept -> const char* {
+            for (uint32_t i = begin; i < end; ++i) {
+                failedIndex = i;
+                // Copied out rather than referenced: the table may sit at any
+                // offset in the mapping, and a local keeps every check below
+                // reading the same bytes.
+                PakEntryRecord record;
+                std::memcpy(&record, recordBase + static_cast<size_t>(i) * sizeof(PakEntryRecord),
+                            sizeof(PakEntryRecord));
 
-            PakFileInfo& info = table.infos[i];
-            info.originalSize = record.originalSize;
-            info.compressedSize = record.compressedSize;
-            info.offset = record.offset;
-            info.pathHash = record.pathHash;
-            info.contentHash = record.contentHash;
-            info.flags = record.flags;
-            info.compressed = PakInternal::IsCompressed(record.flags);
-            if (PakInternal::IsChunked(record.flags)) {
-                if (record.chunkSizeLog2 == 0 || record.chunkSizeLog2 > 31) {
-                    Log(PakLogLevel::Error, "PakReader::Open: Invalid chunk size in entry record.");
-                    pakStream_.close();
-                    return false;
+                const uint64_t diskSize = record.compressedSize;
+                const uint8_t compressionFlags = record.flags &
+                    (PAK_FLAG_LZ4_COMPRESSED | PAK_FLAG_ZSTD_COMPRESSED);
+                const bool chunked = PakInternal::IsChunked(record.flags);
+                if ((record.flags & ~(PAK_FLAG_LZ4_COMPRESSED | PAK_FLAG_ZSTD_COMPRESSED | PAK_FLAG_CHUNKED)) != 0 ||
+                    compressionFlags == (PAK_FLAG_LZ4_COMPRESSED | PAK_FLAG_ZSTD_COMPRESSED) ||
+                    (chunked && (compressionFlags == 0 || record.chunkSizeLog2 < 12 || record.chunkSizeLog2 > 24)) ||
+                    (!chunked && record.chunkSizeLog2 != 0) ||
+                    (compressionFlags == 0 && diskSize != record.originalSize) ||
+                    (compressionFlags != 0 && (record.originalSize == 0 || diskSize == 0 ||
+                        record.originalSize > MAX_COMPRESSIBLE_ENTRY_SIZE || diskSize > MAX_COMPRESSIBLE_ENTRY_SIZE)) ||
+                    record.originalSize > options.maxEntryDecodedBytes) {
+                    return "PakReader::Open: Invalid entry flags, sizes, or decoded-size budget.";
                 }
-                info.chunkSize = 1u << record.chunkSizeLog2;
-            }
-
-            if (!table.nameBlob.empty()) {
-                std::string_view name(table.nameBlob.data() + record.nameOffset, record.nameLength);
-                // Same canonical separator rule as the writer; retain legacy
-                // valid path spelling (including case and dot characters).
-                bool valid = !name.empty() && name.front() != '/' &&
-                    name.find('\\') == std::string_view::npos &&
-                    name.find_first_of("<>:\"|?*\0", 0, 8) == std::string_view::npos &&
-                    name.find("..") == std::string_view::npos;
-                if (!valid || PakPathHash(name) != record.pathHash) {
-                    Log(PakLogLevel::Error, "PakReader::Open: Invalid canonical filename or path hash.");
-                    pakStream_.close();
-                    return false;
+                if (record.offset > pakFileSize || diskSize > pakFileSize - record.offset) {
+                    return "PakReader::Open: Entry exceeds archive bounds.";
                 }
-                if (options.loadNames) info.filename = name;
+                if (record.offset < sizeof(PakHeader) ||
+                    overlaps(record.offset, diskSize, header_.fileTableOffset, tableEnd) ||
+                    overlaps(record.offset, diskSize, header_.nameBlobOffset, namesEnd)) {
+                    return "PakReader::Open: Entry overlaps archive metadata.";
+                }
+                // Names are bounds-checked against the blob size from the header, so
+                // this holds whether or not the blob was actually loaded.
+                if (record.nameLength == 0 ||
+                    record.nameOffset > header_.nameBlobSize ||
+                    record.nameLength > header_.nameBlobSize - record.nameOffset) {
+                    return "PakReader::Open: Name range outside the name blob.";
+                }
+
+                PakFileInfo& info = table.infos[i];
+                info.originalSize = record.originalSize;
+                info.compressedSize = record.compressedSize;
+                info.offset = record.offset;
+                info.pathHash = record.pathHash;
+                info.contentHash = record.contentHash;
+                info.flags = record.flags;
+                info.compressed = PakInternal::IsCompressed(record.flags);
+                if (chunked) info.chunkSize = 1u << record.chunkSizeLog2;
+
+                if (names) {
+                    // On the mapped path this view points into the mapping, which
+                    // the snapshot owns for as long as the table exists.
+                    std::string_view name(names + record.nameOffset, record.nameLength);
+                    if (!IsCanonicalEntryName(name) || PakPathHash(name) != record.pathHash) {
+                        return "PakReader::Open: Invalid canonical filename or path hash.";
+                    }
+                    if (options.loadNames) info.filename = name;
+                }
+            }
+            return nullptr;
+        };
+
+        // Large tables are validated in parallel slices. Every check is
+        // independent per record, so this is a straight split; the earliest
+        // failing record decides the diagnostic, exactly as a serial pass
+        // would. Small tables stay on this thread, where starting workers
+        // would cost more than it saves.
+        constexpr uint32_t kEntriesPerWorker = 8192;
+        constexpr uint32_t kMaxWorkers = 8;
+        uint32_t workers = numFiles / kEntriesPerWorker;
+        const uint32_t hardware = (std::max)(1u, std::thread::hardware_concurrency());
+        workers = (std::min)({workers, hardware, kMaxWorkers});
+        if (workers < 2) workers = 1;
+
+        struct SliceResult {
+            const char* error = nullptr;
+            uint32_t failedIndex = 0;
+        };
+        std::array<SliceResult, kMaxWorkers> results{};
+        const uint32_t sliceSize = workers > 1 ? (numFiles + workers - 1) / workers : numFiles;
+        const auto runSlice = [&](uint32_t slice) noexcept {
+            const uint32_t begin = slice * sliceSize;
+            const uint32_t end = (std::min)(numFiles, begin + sliceSize);
+            results[slice].error = validateRange(begin, end, results[slice].failedIndex);
+        };
+        {
+            std::vector<std::thread> threads;
+            uint32_t inlineFrom = 1;
+            try {
+                threads.reserve(workers - 1);
+                for (uint32_t slice = 1; slice < workers; ++slice) {
+                    threads.emplace_back(runSlice, slice);
+                    inlineFrom = slice + 1;
+                }
+            } catch (const std::exception&) {
+                // Could not start a worker (system_error or bad_alloc): the remaining slices just run here.
+            }
+            runSlice(0);
+            for (uint32_t slice = inlineFrom; slice < workers; ++slice) runSlice(slice);
+            for (auto& thread : threads) thread.join();
+        }
+        for (uint32_t slice = 0; slice < workers; ++slice) {
+            if (results[slice].error) {
+                Log(PakLogLevel::Error, results[slice].error);
+                pakStream_.close();
+                return false;
             }
         }
         if (!options.loadNames) std::vector<char>{}.swap(table.nameBlob);
@@ -385,23 +498,25 @@ bool PakReader::Open(const std::string& pakFilename, const PakOpenOptions& optio
             return false;
         }
 
-        // Attempt memory-mapped I/O -- close ifstream first to avoid double file handle
-        pakStream_.close();
+        // The record table is never read again -- infos now holds it -- and
+        // without resident names neither is the name blob, so their pages
+        // leave the working set instead of lingering as metadata nobody uses.
+        if (useMmap) {
+            PakPlatform::ReleaseMappedRange(guard->mf, header_.fileTableOffset, recordBytes);
+            if (!options.loadNames) {
+                PakPlatform::ReleaseMappedRange(guard->mf, header_.nameBlobOffset,
+                                                header_.nameBlobSize);
+            }
+        }
 
-        auto guard = std::make_shared<PakInternal::MappedFileGuard>();
-        guard->mf = PakPlatform::MapFileReadOnly(pakFilename.c_str());
-        if (guard->mf.data && guard->mf.size == pakFileSize) {
+        // Streaming keeps the stream it parsed with; the mapped path never
+        // opened one.
+        snapshot->useMmap = useMmap;
+        if (useMmap) {
             snapshot->guardPtr = guard.get();
             snapshot->guard = std::move(guard);
-            snapshot->useMmap = true;
         } else {
-            // Fallback: re-open ifstream (guard destructor unmaps if needed)
-            snapshot->useMmap = false;
-            pakStream_.open(PakPlatform::PathFromUtf8(pakFilename), std::ios::binary);
-            if (!pakStream_) {
-                Log(PakLogLevel::Error, "PakReader::Open: Failed to re-open pak file for streaming.");
-                return false;
-            }
+            pakStream_.clear();
         }
 
         {
@@ -769,7 +884,7 @@ PakStatus PakReader::ReadEntryToBuffer(const PakFileInfo& entry,
         thread_local std::vector<uint8_t> chunkScratch;
         decompressStatus = PakInternal::DecompressChunkedRange(
             entry.flags, compressedData, diskSize, entry.originalSize,
-            0, output.data(), entry.originalSize, chunkScratch);
+            0, output.data(), entry.originalSize, chunkScratch, snapshot.decodeThreads);
     } else {
         decompressStatus = PakInternal::DecompressBuffer(
             entry.flags, compressedData, diskSize, output.data(), entry.originalSize);
@@ -928,7 +1043,8 @@ PakStatus PakReader::ReadRange(PakFileHandle handle, uint64_t rangeOffset,
         thread_local std::vector<uint8_t> chunkScratch;
         PakStatus chunkStatus = PakInternal::DecompressChunkedRange(
             entry.flags, payload, entry.compressedSize, entry.originalSize,
-            rangeOffset, destination.data(), destination.size(), chunkScratch);
+            rangeOffset, destination.data(), destination.size(), chunkScratch,
+            snapshot.decodeThreads);
         if (chunkStatus != PakStatus::Ok) return chunkStatus;
 
         if (bytesWritten) *bytesWritten = destination.size();

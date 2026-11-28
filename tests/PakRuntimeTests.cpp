@@ -289,6 +289,141 @@ static void CorruptArchiveFailsOpen()
     assert(!reader.Open(pakPath.string()));
 }
 
+// Large tables are validated in parallel slices. Corruption that only a late
+// slice sees must still fail Open(), and an intact archive of the same size
+// must open with every entry resolvable.
+static void LargeTableValidatesEverySlice()
+{
+    fs::path root = TestRoot();
+    fs::path pakPath = root / "large_table.pak";
+
+    constexpr uint32_t kEntries = 40000;
+    std::map<std::string, std::vector<uint8_t>> files;
+    for (uint32_t i = 0; i < kEntries; ++i) {
+        files["dir" + std::to_string(i % 97) + "/entry" + std::to_string(i) + ".bin"] =
+            Bytes(std::to_string(i));
+    }
+
+    Pakker pakker;
+    assert(pakker.CreatePak(pakPath.string(), files, PakOptions{}));
+
+    // Without mmap every read goes through the decoded cache; 40k persistent
+    // cache files would dominate the test for no coverage gain.
+    PakCacheOptions uncached = TestCacheOptions(root);
+    uncached.enabled = false;
+    {
+        PakReader reader;
+        reader.SetCacheOptions(uncached);
+        assert(reader.Open(pakPath.string()));
+        assert(reader.GetFileCount() == kEntries);
+        for (const auto& [name, data] : files) {
+            std::vector<uint8_t> output;
+            assert(reader.Load(reader.Find(name), output) == PakStatus::Ok);
+            assert(output == data);
+        }
+    }
+
+    PakInternal::PakHeader header;
+    {
+        std::ifstream stream(pakPath, std::ios::binary);
+        assert(PakInternal::ReadPakHeader(stream, header));
+    }
+    const auto corruptAt = [&](uint64_t position, const void* bytes, size_t size) {
+        std::fstream stream(pakPath, std::ios::in | std::ios::out | std::ios::binary);
+        assert(stream);
+        stream.seekp(static_cast<std::streamoff>(position), std::ios::beg);
+        stream.write(static_cast<const char*>(bytes), static_cast<std::streamsize>(size));
+    };
+
+    // Bad data offset in the last record.
+    const uint64_t lastRecord = header.fileTableOffset +
+        static_cast<uint64_t>(kEntries - 1) * sizeof(PakInternal::PakEntryRecord);
+    uint64_t original = 0;
+    {
+        std::ifstream stream(pakPath, std::ios::binary);
+        stream.seekg(static_cast<std::streamoff>(lastRecord));
+        stream.read(reinterpret_cast<char*>(&original), sizeof(original));
+    }
+    const uint64_t badOffset = UINT64_MAX - 8;
+    corruptAt(lastRecord, &badOffset, sizeof(badOffset));
+    {
+        PakReader reader;
+        reader.SetCacheOptions(uncached);
+        assert(!reader.Open(pakPath.string()));
+        PakOpenOptions noNames;
+        noNames.loadNames = false;
+        assert(!reader.Open(pakPath.string(), noNames));
+    }
+    corruptAt(lastRecord, &original, sizeof(original));
+
+    // A reserved character in the last name breaks the name rule and its hash.
+    const char reserved = '*';
+    corruptAt(header.nameBlobOffset + header.nameBlobSize - 1, &reserved, 1);
+    {
+        PakReader reader;
+        reader.SetCacheOptions(uncached);
+        assert(!reader.Open(pakPath.string()));
+    }
+}
+
+// Large chunked reads split their blocks across worker threads. Every thread
+// count must produce identical bytes, for whole loads and for ranges whose
+// ends fall mid-block and whose blocks straddle worker spans.
+static void ParallelChunkedDecodeMatchesSerial()
+{
+    fs::path root = TestRoot();
+
+    // Mixed content: compressible runs interleaved with noise, so the archive
+    // holds both encoded blocks and blocks stored raw.
+    std::vector<uint8_t> asset(9 * 1024 * 1024 + 12345);
+    std::mt19937 rng(7);
+    for (size_t i = 0; i < asset.size(); ++i) {
+        asset[i] = ((i / 65536) % 3 == 0) ? static_cast<uint8_t>(rng())
+                                           : static_cast<uint8_t>((i / 97) & 0xFF);
+    }
+
+    PakCacheOptions uncached = TestCacheOptions(root);
+    uncached.enabled = false;
+
+    for (PakCompression method : {PakCompression::LZ4, PakCompression::Zstd}) {
+        fs::path pakPath = root / (method == PakCompression::LZ4 ? "chunked_lz4.pak" : "chunked_zstd.pak");
+        PakOptions options;
+        options.compression = method;
+        options.compressionChunkSize = 64 * 1024;
+        Pakker pakker;
+        assert(pakker.CreatePak(pakPath.string(), {{"big.bin", asset}}, options));
+
+        for (uint32_t threads : {1u, 2u, 3u, 7u, 0u}) {
+            PakReader reader;
+            reader.SetCacheOptions(uncached);
+            PakOpenOptions openOptions;
+            openOptions.decodeThreads = threads;
+            assert(reader.Open(pakPath.string(), openOptions));
+            const PakFileHandle handle = reader.Find("big.bin");
+            assert(reader.Info(handle)->chunkSize == 64 * 1024);
+
+            std::vector<uint8_t> loaded;
+            assert(reader.Load(handle, loaded) == PakStatus::Ok);
+            assert(loaded == asset);
+
+            const std::pair<uint64_t, uint64_t> ranges[] = {
+                {0, asset.size()},
+                {1, asset.size() - 2},
+                {65536 * 3 + 17, 5 * 1024 * 1024 + 4099},
+                {asset.size() - 3 * 1024 * 1024 - 5, 3 * 1024 * 1024 + 5},
+                {4096, 100},
+            };
+            for (const auto& [offset, size] : ranges) {
+                std::vector<uint8_t> out(static_cast<size_t>(size));
+                uint64_t written = 0;
+                assert(reader.ReadRange(handle, offset, out, &written) == PakStatus::Ok);
+                assert(written == size);
+                assert(std::equal(out.begin(), out.end(), asset.begin() + offset));
+            }
+        }
+    }
+}
+
 static void EmptyArchiveOpens()
 {
     fs::path root = TestRoot();
@@ -3245,6 +3380,8 @@ int main()
     ExtensionDoesNotBlockCompression();
     OldVersionRejected();
     CorruptArchiveFailsOpen();
+    LargeTableValidatesEverySlice();
+    ParallelChunkedDecodeMatchesSerial();
     EmptyArchiveOpens();
     MemoryCacheStoresDecodedEntries();
     MemoryCacheEvictsLeastRecentlyUsedEntry();

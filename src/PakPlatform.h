@@ -52,6 +52,12 @@ struct PrefetchRange {
 // slower than not hinting at all when the pages are already resident.
 bool PrefetchMappedRanges(const MappedFile& mf, const PrefetchRange* ranges, size_t count);
 
+// Best-effort hint that a mapped byte range will not be read again soon: the
+// whole pages inside it are dropped from the process working set. The mapping
+// stays valid; a later access just faults the page back in from the file
+// cache. Used for metadata that Open() parses once and never revisits.
+void ReleaseMappedRange(const MappedFile& mf, uint64_t offset, uint64_t size);
+
 // Best-effort hint that a file byte range will be read soon when mmap is not
 // available. Returns true when unsupported so callers can keep this advisory.
 bool PrefetchFileRange(const char* path, uint64_t offset, uint64_t size);

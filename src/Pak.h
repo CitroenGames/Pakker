@@ -165,6 +165,10 @@ uint64_t SafeStreamPos(std::ios& stream, std::streampos pos);
 bool ValidateEntry(const PakEntry& entry, uint64_t pakFileSize);
 
 bool ReadPakHeader(std::istream& stream, PakHeader& header);
+// Same as above for a header already in memory (the mapped archive). `size`
+// is the number of readable bytes at `data`.
+bool ReadPakHeader(const void* data, uint64_t size, PakHeader& header);
+bool ValidatePakHeader(const PakHeader& header);
 bool WritePakHeader(std::ostream& stream, const PakHeader& header);
 
 // Reads the v7 file table (records followed by the name blob) and expands it
@@ -461,6 +465,15 @@ struct PakOpenOptions {
     // Maximum declared decoded size of each entry. Open() rejects entries
     // above it; Load() rechecks before resizing the caller's output vector.
     uint64_t maxEntryDecodedBytes = UINT64_MAX;
+
+    // Upper bound on threads used to decode one large chunked read (see
+    // PakOptions::compressionChunkSize). A read covering a few MiB or more of
+    // a chunked entry splits its blocks across short-lived worker threads,
+    // each given at least 1 MiB of output; smaller reads always decode on the
+    // calling thread. 0 means std::thread::hardware_concurrency(). Set 1 when
+    // the engine already decodes from its own saturated worker pool, so that
+    // concurrent large reads do not oversubscribe the CPU.
+    uint32_t decodeThreads = 0;
 };
 
 // ---------------------------------------------------------------------------
@@ -858,6 +871,7 @@ private:
         bool useMmap = false;
         bool verifyOnRead = false;
         uint64_t maxEntryDecodedBytes = UINT64_MAX;
+        uint32_t decodeThreads = 0;
         uint64_t fileSize = 0;
         uint64_t archiveFingerprint = 0;
     };

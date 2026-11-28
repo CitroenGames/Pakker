@@ -34,6 +34,7 @@ and the complete API.
 - Layered base, patch, DLC, and language archives
 - Parallel archive creation and thread-safe runtime reads
 - Batched prefetch-aware reads and bounded decoded caches
+- Multithreaded decoding of large chunked reads
 - No external runtime dependencies; codecs are vendored
 
 ## Current large-game benchmark
@@ -47,20 +48,20 @@ requests:
 
 | Measurement | Result |
 |-------------|-------:|
-| Archive creation | 196.365 ms |
+| Archive creation | 162.380 ms |
 | Archive size | 7.63221 MiB |
-| Open with names | 32.8174 ms |
-| Resident metadata with names | 6.42969 MiB (134 bytes/entry) |
-| Random path lookup | 382.194 ns/lookup |
-| Missing path lookup | 128.432 ns/lookup |
-| Precomputed-hash lookup with names | 45.144 ns/lookup |
-| Verify all 50,000 entries | 2.1726 ms |
-| Enumerate and sort all names | 9.9907 ms |
-| Open without names | 3.4889 ms |
-| Resident metadata without names | 4.11719 MiB (86 bytes/entry) |
-| Precomputed-hash lookup without names | 31.618 ns/lookup |
-| Eight duplicate mount requests | 6.6946 ms total (0.836825 ms/request) |
-| Resident duplicate-mount state | 6.08203 MiB |
+| Open with names | 3.5785 ms |
+| Resident metadata with names | 6.78125 MiB (142 bytes/entry) |
+| Random path lookup | 319.596 ns/lookup |
+| Missing path lookup | 114.780 ns/lookup |
+| Precomputed-hash lookup with names | 33.358 ns/lookup |
+| Verify all 50,000 entries | 1.8200 ms |
+| Enumerate and sort all names | 6.5806 ms |
+| Open without names | 2.9929 ms |
+| Resident metadata without names | 4.07422 MiB (85 bytes/entry) |
+| Precomputed-hash lookup without names | 15.066 ns/lookup |
+| Eight duplicate mount requests | 4.4600 ms total (0.5575 ms/request) |
+| Resident duplicate-mount state | 6.09375 MiB |
 | Duplicate-mount result | 1 unique layer, reference count 8 |
 
 The mount measurement uses `PakOpenOptions::loadNames = false`. Results are a

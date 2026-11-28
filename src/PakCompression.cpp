@@ -2,6 +2,9 @@
 #include "PakInternal.h"
 #include <cstring>
 #include <algorithm>
+#include <memory>
+#include <thread>
+#include <vector>
 
 #include "vendor/lz4.h"
 #include "vendor/zstd/zstd.h"
@@ -220,7 +223,7 @@ PakStatus ParseChunkTable(const uint8_t* payload, uint64_t payloadSize,
 PakStatus DecompressChunkedRange(uint8_t flags, const uint8_t* payload, uint64_t payloadSize,
                                  uint64_t originalSize, uint64_t rangeOffset,
                                  uint8_t* dst, uint64_t rangeSize,
-                                 std::vector<uint8_t>& scratch)
+                                 std::vector<uint8_t>& scratch, uint32_t maxThreads)
 {
     if (rangeSize == 0) return PakStatus::Ok;
     if (rangeOffset > originalSize || rangeSize > originalSize - rangeOffset) {
@@ -238,49 +241,119 @@ PakStatus DecompressChunkedRange(uint8_t flags, const uint8_t* payload, uint64_t
     const uint32_t firstChunk = static_cast<uint32_t>(rangeOffset / chunkSize);
     const uint32_t lastChunk =
         static_cast<uint32_t>((rangeOffset + rangeSize - 1) / chunkSize);
+    const uint64_t rangeEnd = rangeOffset + rangeSize;
+
+    // Decodes chunks [begin, end) of the range. `payloadCursor` is where chunk
+    // `begin` starts in the payload. Each chunk lands at its own fixed place
+    // in `dst`, so disjoint chunk spans can decode concurrently.
+    const auto decodeChunks = [&](uint32_t begin, uint32_t end, uint64_t payloadCursor,
+                                  std::vector<uint8_t>& chunkScratch) noexcept -> PakStatus {
+        for (uint32_t i = begin; i < end; ++i) {
+            const uint64_t chunkStart = static_cast<uint64_t>(i) * chunkSize;
+            const uint64_t rawSize =
+                (std::min)(static_cast<uint64_t>(chunkSize), originalSize - chunkStart);
+            const uint64_t stored = sizes[i];
+
+            // The slice of this chunk the caller actually asked for.
+            const uint64_t copyStart = (std::max)(rangeOffset, chunkStart);
+            const uint64_t copyEnd = (std::min)(rangeEnd, chunkStart + rawSize);
+            const uint64_t copySize = copyEnd - copyStart;
+            const uint64_t copyFromChunk = copyStart - chunkStart;
+            uint8_t* out = dst + (copyStart - rangeOffset);
+
+            if (stored == rawSize) {
+                // Stored raw, so no decode at all -- copy the slice directly.
+                std::memcpy(out, payload + payloadCursor + copyFromChunk,
+                            static_cast<size_t>(copySize));
+            } else if (copySize == rawSize) {
+                // The whole chunk is wanted: decode straight into the destination.
+                PakStatus chunkStatus = DecompressBuffer(flags, payload + payloadCursor, stored,
+                                                         out, rawSize);
+                if (chunkStatus != PakStatus::Ok) return chunkStatus;
+            } else {
+                // A partial chunk still has to be decoded whole, then sliced.
+                try {
+                    chunkScratch.resize(static_cast<size_t>(rawSize));
+                } catch (const std::bad_alloc&) {
+                    return PakStatus::IoError;
+                }
+                PakStatus chunkStatus = DecompressBuffer(flags, payload + payloadCursor, stored,
+                                                         chunkScratch.data(), rawSize);
+                if (chunkStatus != PakStatus::Ok) return chunkStatus;
+                std::memcpy(out, chunkScratch.data() + copyFromChunk,
+                            static_cast<size_t>(copySize));
+            }
+            payloadCursor += stored;
+        }
+        return PakStatus::Ok;
+    };
 
     // Skip the chunks the range does not touch. This is the whole point of
     // chunking: decode cost tracks the range asked for, not the entry size.
     uint64_t payloadCursor = firstChunkOffset;
     for (uint32_t i = 0; i < firstChunk; ++i) payloadCursor += sizes[i];
 
-    uint64_t written = 0;
-    for (uint32_t i = firstChunk; i <= lastChunk; ++i) {
-        const uint64_t chunkStart = static_cast<uint64_t>(i) * chunkSize;
-        const uint64_t rawSize =
-            (std::min)(static_cast<uint64_t>(chunkSize), originalSize - chunkStart);
-        const uint64_t stored = sizes[i];
-
-        // The slice of this chunk the caller actually asked for.
-        const uint64_t copyStart = (std::max)(rangeOffset, chunkStart);
-        const uint64_t copyEnd = (std::min)(rangeOffset + rangeSize, chunkStart + rawSize);
-        const uint64_t copySize = copyEnd - copyStart;
-        const uint64_t copyFromChunk = copyStart - chunkStart;
-
-        if (stored == rawSize) {
-            // Stored raw, so no decode at all -- copy the slice directly.
-            std::memcpy(dst + written, payload + payloadCursor + copyFromChunk,
-                        static_cast<size_t>(copySize));
-        } else if (copySize == rawSize) {
-            // The whole chunk is wanted: decode straight into the destination.
-            status = DecompressBuffer(flags, payload + payloadCursor, stored,
-                                      dst + written, rawSize);
-            if (status != PakStatus::Ok) return status;
-        } else {
-            // A partial chunk still has to be decoded whole, then sliced.
-            scratch.resize(static_cast<size_t>(rawSize));
-            status = DecompressBuffer(flags, payload + payloadCursor, stored,
-                                      scratch.data(), rawSize);
-            if (status != PakStatus::Ok) return status;
-            std::memcpy(dst + written, scratch.data() + copyFromChunk,
-                        static_cast<size_t>(copySize));
-        }
-
-        written += copySize;
-        payloadCursor += stored;
+    // Large ranges are split into contiguous chunk spans decoded on worker
+    // threads, the way a streaming engine hands finished blocks to its job
+    // pool. Each worker is given at least kMinBytesPerWorker of output, so
+    // the thread start cost stays small next to the decode it saves.
+    constexpr uint64_t kMinBytesPerWorker = 1ull << 20;
+    constexpr uint32_t kMaxWorkers = 16;
+    const uint32_t chunkCount = lastChunk - firstChunk + 1;
+    uint32_t workers = maxThreads != 0 ? maxThreads : std::thread::hardware_concurrency();
+    workers = (std::min)({workers, kMaxWorkers, chunkCount,
+                          static_cast<uint32_t>((std::min)(rangeSize / kMinBytesPerWorker,
+                                                           static_cast<uint64_t>(kMaxWorkers)))});
+    if (workers < 2) {
+        return decodeChunks(firstChunk, lastChunk + 1, payloadCursor, scratch);
     }
 
-    return written == rangeSize ? PakStatus::Ok : PakStatus::DecompressionFailed;
+    struct Span {
+        uint32_t begin = 0;
+        uint32_t end = 0;
+        uint64_t payloadCursor = 0;
+        PakStatus status = PakStatus::Ok;
+    };
+    Span spans[kMaxWorkers];
+    {
+        uint32_t chunk = firstChunk;
+        for (uint32_t w = 0; w < workers; ++w) {
+            const uint32_t count = chunkCount / workers + (w < chunkCount % workers ? 1 : 0);
+            spans[w].begin = chunk;
+            spans[w].end = chunk + count;
+            spans[w].payloadCursor = payloadCursor;
+            for (uint32_t i = chunk; i < chunk + count; ++i) payloadCursor += sizes[i];
+            chunk += count;
+        }
+    }
+
+    // Only the first and last spans can hold a partial chunk, so only they
+    // can need scratch. Span 0 runs here and uses the caller's buffer.
+    std::vector<std::thread> threads;
+    uint32_t started = 1;
+    try {
+        threads.reserve(workers - 1);
+        for (uint32_t w = 1; w < workers; ++w) {
+            threads.emplace_back([&spans, &decodeChunks, w]() noexcept {
+                std::vector<uint8_t> workerScratch;
+                spans[w].status = decodeChunks(spans[w].begin, spans[w].end,
+                                               spans[w].payloadCursor, workerScratch);
+            });
+            started = w + 1;
+        }
+    } catch (const std::exception&) {
+        // Could not start a worker: decode its share here instead.
+    }
+    spans[0].status = decodeChunks(spans[0].begin, spans[0].end, spans[0].payloadCursor, scratch);
+    for (uint32_t w = started; w < workers; ++w) {
+        spans[w].status = decodeChunks(spans[w].begin, spans[w].end, spans[w].payloadCursor, scratch);
+    }
+    for (auto& thread : threads) thread.join();
+
+    for (uint32_t w = 0; w < workers; ++w) {
+        if (spans[w].status != PakStatus::Ok) return spans[w].status;
+    }
+    return PakStatus::Ok;
 }
 
 PakStatus DecompressBuffer(uint8_t flags, const uint8_t* src, uint64_t srcSize,
@@ -305,8 +378,19 @@ PakStatus DecompressBuffer(uint8_t flags, const uint8_t* src, uint64_t srcSize,
     }
 
     if (flags & PAK_FLAG_ZSTD_COMPRESSED) {
-        size_t result = ZSTD_decompress(dst, static_cast<size_t>(originalSize),
-                                         src, static_cast<size_t>(srcSize));
+        // ZSTD_decompress() heap-allocates and initializes a fresh context
+        // (~100 KB) on every call. That dominates small entries and is paid
+        // once per block on chunked ones, so each thread keeps one context
+        // and reuses it. A context carries no state between frames.
+        struct DCtxDeleter {
+            void operator()(ZSTD_DCtx* context) const noexcept { ZSTD_freeDCtx(context); }
+        };
+        thread_local std::unique_ptr<ZSTD_DCtx, DCtxDeleter> context(ZSTD_createDCtx());
+        size_t result = context
+            ? ZSTD_decompressDCtx(context.get(), dst, static_cast<size_t>(originalSize),
+                                  src, static_cast<size_t>(srcSize))
+            : ZSTD_decompress(dst, static_cast<size_t>(originalSize),
+                              src, static_cast<size_t>(srcSize));
         if (ZSTD_isError(result) || static_cast<uint64_t>(result) != originalSize) {
             Log(PakLogLevel::Error, std::string("DecompressBuffer: Zstd decompression failed: ") +
                 (ZSTD_isError(result) ? ZSTD_getErrorName(result) : "size mismatch"));
