@@ -482,6 +482,28 @@ Prefetch is advisory:
 - Unsupported platforms return success for file-range prefetch when no useful
   operation exists.
 
+Identity of the mapped file:
+
+- `PakReader::SourceNativeHandle()` returns the borrowed handle the mapping
+  keeps open (`MappedFile::fd` on POSIX, `MappedFile::fileHandle` on Windows,
+  never `mappingHandle`), and `-1` when the reader has no file mapping (closed,
+  stream fallback, `PAK_NO_MMAP`). Callers that need a handle proof fail
+  closed on `-1`.
+- `PakReader::GetSourceFileIdentity()` wraps
+  `PakPlatform::GetMappedFileIdentity()`: `fstat` on POSIX,
+  `GetFileInformationByHandleEx` (`FileIdInfo`, `FileBasicInfo`) plus
+  `GetFileSizeEx` on Windows. It is read live on every call and is false
+  whenever the handle would be `-1`.
+- Both read the published snapshot lock-free, like `IsMapped()`. The handle
+  is valid until `Close()`, the next `Open()`, a move from or into the
+  reader, or destruction. For a region open it is the container file.
+- The identity covers bytes read from the mapping only: the persistent and
+  in-memory decoded caches serve bytes without re-reading the file, and an
+  in-place write keeps the identity (use `verifyOnRead`/`VerifyEntry()` for
+  content).
+- Every POSIX `open()` in `PakPlatform.cpp` uses `O_CLOEXEC`. Keep it there so
+  the mapped descriptor never leaks into a child process.
+
 ## Logging
 
 The library is silent by default. All internal messages go through

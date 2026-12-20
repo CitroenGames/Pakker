@@ -626,6 +626,36 @@ bool PakReader::IsMapped() const
     return snapshot != nullptr && snapshot->useMmap;
 }
 
+std::intptr_t PakReader::SourceNativeHandle() const noexcept
+{
+    const ReadSnapshot* snapshot = AcquireSnapshot();
+    if (snapshot == nullptr || !snapshot->useMmap || snapshot->guardPtr == nullptr) return -1;
+#ifndef PAK_NO_MMAP
+    const PakPlatform::MappedFile& mf = snapshot->guardPtr->mf;
+#ifdef _WIN32
+    // The file handle, never mappingHandle. A null handle maps to the sentinel.
+    if (mf.fileHandle == nullptr) return -1;
+    return reinterpret_cast<std::intptr_t>(mf.fileHandle);
+#else
+    return mf.fd >= 0 ? static_cast<std::intptr_t>(mf.fd) : -1;
+#endif
+#else
+    return -1;
+#endif
+}
+
+bool PakReader::GetSourceFileIdentity(PakSourceFileIdentity& out) const
+{
+    out = {};
+    const ReadSnapshot* snapshot = AcquireSnapshot();
+    if (snapshot == nullptr || !snapshot->useMmap || snapshot->guardPtr == nullptr) return false;
+#ifndef PAK_NO_MMAP
+    return PakPlatform::GetMappedFileIdentity(snapshot->guardPtr->mf, out);
+#else
+    return false;
+#endif
+}
+
 // ---------------------------------------------------------------------------
 // Handle lookup and metadata
 // ---------------------------------------------------------------------------
