@@ -421,14 +421,21 @@ if (reader.GetSourceFileIdentity(identity) &&
   `GetSourceFileIdentity()` returns `false` (and resets `identity`) in the same
   cases and when the OS query fails.
 - **Borrowed.** Do not close the handle, change its flags, lock it, or
-  `read()`/`lseek()` through it (the file offset is shared). `dup()` clears
-  `FD_CLOEXEC` on the copy. It stays valid until the first of `Close()`, the
-  next `Open()`, moving from the reader, move-assigning another reader into
-  it, or destruction. `PakView`/`PakSpan` keep the mapping alive after
-  `Close()`, but the reader then reports `-1` and nothing is promised about
-  the handle. On POSIX the mapped descriptor is opened with `O_CLOEXEC`; the
-  stream fallback's `std::ifstream` is not guaranteed to be, but exposes no
-  handle.
+  `read()`/`lseek()` through it (the file offset is shared). On POSIX,
+  positioned reads (`pread()`) are allowed: they neither use nor move the
+  shared offset. On Windows, do not `ReadFile()` through it, not even with an
+  `OVERLAPPED` offset (the handle is synchronous, so the read moves its file
+  pointer); open a second handle with `ReOpenFile()` instead, read-only and
+  with a share mode that includes `FILE_SHARE_READ`. That handle has its own
+  file pointer and belongs to the caller, who closes it; the lifetime rules
+  here do not apply to it. `dup()` of the POSIX descriptor clears
+  `FD_CLOEXEC` on the copy. The borrowed handle stays valid until the first of
+  `Close()`, the next `Open()`, moving from the reader, move-assigning
+  another reader into it, or destruction. `PakView`/`PakSpan` keep the
+  mapping alive after `Close()`, but the reader then reports `-1` and nothing
+  is promised about the handle. On POSIX the mapped descriptor is opened with
+  `O_CLOEXEC`; the stream fallback's `std::ifstream` is not guaranteed to be,
+  but exposes no handle.
 - **Region opens.** For an archive stored inside another file the handle and
   identity are those of the whole container file; `identity.size` is the
   container's size, never the region's.
