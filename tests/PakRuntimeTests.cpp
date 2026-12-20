@@ -28,6 +28,20 @@
 #include <thread>
 #include <vector>
 
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#else
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#endif
+
 namespace fs = std::filesystem;
 
 static std::vector<uint8_t> Bytes(std::string_view text)
@@ -3754,6 +3768,302 @@ static void Utf8FilesystemPathsRoundTrip()
     assert(writer.ListFiles(PakPlatform::PathToUtf8(rebuilt)) == std::vector<std::string>{entry});
 }
 
+// ---------------------------------------------------------------------------
+// Identity of the mapped file (SourceNativeHandle / GetSourceFileIdentity)
+// ---------------------------------------------------------------------------
+
+static void WriteIdentityTestPak(const fs::path& path, size_t payloadSize, uint8_t seed)
+{
+    std::map<std::string, std::vector<uint8_t>> files;
+    files["identity/payload.bin"] = PatternBytes(payloadSize, seed);
+    Pakker pakker;
+    assert(pakker.CreatePak(path.string(), files, PakOptions{}));
+}
+
+#ifndef PAK_NO_MMAP
+
+// The identity of a path read through the test's own handle, independent of
+// the library's implementation.
+static PakSourceFileIdentity IdentityOfPath(const fs::path& path)
+{
+    PakSourceFileIdentity identity;
+#ifdef _WIN32
+    HANDLE file = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr,
+                              OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    assert(file != INVALID_HANDLE_VALUE);
+    FILE_ID_INFO idInfo{};
+    FILE_BASIC_INFO basicInfo{};
+    LARGE_INTEGER fileSize{};
+    const bool ok =
+        GetFileInformationByHandleEx(file, FileIdInfo, &idInfo, static_cast<DWORD>(sizeof(idInfo))) != FALSE &&
+        GetFileInformationByHandleEx(file, FileBasicInfo, &basicInfo, static_cast<DWORD>(sizeof(basicInfo))) != FALSE &&
+        GetFileSizeEx(file, &fileSize) != FALSE;
+    CloseHandle(file);
+    assert(ok);
+    identity.volume = static_cast<uint64_t>(idInfo.VolumeSerialNumber);
+    std::memcpy(identity.fileId.data(), idInfo.FileId.Identifier, identity.fileId.size());
+    identity.size = static_cast<uint64_t>(fileSize.QuadPart);
+    identity.modified = static_cast<uint64_t>(basicInfo.LastWriteTime.QuadPart);
+    identity.changed = static_cast<uint64_t>(basicInfo.ChangeTime.QuadPart);
+#else
+    const int fd = open(path.c_str(), O_RDONLY | O_CLOEXEC);
+    assert(fd >= 0);
+    struct stat st;
+    const bool ok = fstat(fd, &st) == 0;
+    close(fd);
+    assert(ok);
+    identity.volume = static_cast<uint64_t>(st.st_dev);
+    const uint64_t inode = static_cast<uint64_t>(st.st_ino);
+    std::memcpy(identity.fileId.data(), &inode, sizeof(inode));
+    identity.size = static_cast<uint64_t>(st.st_size);
+#ifdef __APPLE__
+    const struct timespec& writeTime = st.st_mtimespec;
+    const struct timespec& changeTime = st.st_ctimespec;
+#else
+    const struct timespec& writeTime = st.st_mtim;
+    const struct timespec& changeTime = st.st_ctim;
+#endif
+    identity.modified = static_cast<uint64_t>(static_cast<int64_t>(writeTime.tv_sec) * INT64_C(1000000000) +
+                                              static_cast<int64_t>(writeTime.tv_nsec));
+    identity.changed = static_cast<uint64_t>(static_cast<int64_t>(changeTime.tv_sec) * INT64_C(1000000000) +
+                                             static_cast<int64_t>(changeTime.tv_nsec));
+#endif
+    return identity;
+}
+
+// "Same file, same length, same write time": everything but `changed`.
+static bool SameFileSizeAndWriteTime(const PakSourceFileIdentity& a, const PakSourceFileIdentity& b)
+{
+    return a.volume == b.volume && a.fileId == b.fileId && a.size == b.size && a.modified == b.modified;
+}
+
+static void SourceFileIdentityOfMappedOpen()
+{
+    const fs::path root = TestRoot();
+    const fs::path pakPath = root / "identity.pak";
+    WriteIdentityTestPak(pakPath, 20000, 1);
+
+    {
+        PakReader reader;
+        reader.SetCacheOptions(TestCacheOptions(root));
+        assert(reader.Open(pakPath.string()));
+        assert(reader.IsMapped());
+        assert(reader.SourceNativeHandle() != -1);
+
+        PakSourceFileIdentity identity;
+        assert(reader.GetSourceFileIdentity(identity));
+        assert(identity.size == fs::file_size(pakPath));
+
+        const PakSourceFileIdentity independent = IdentityOfPath(pakPath);
+        assert(identity.volume == independent.volume);
+        assert(identity.fileId == independent.fileId);
+        assert(identity.modified == independent.modified);
+
+        // Read live on every call; nothing changed, so the value is equal.
+        PakSourceFileIdentity again;
+        assert(reader.GetSourceFileIdentity(again));
+        assert(again == identity);
+    }
+}
+
+static void SourceFileIdentityOfRegionOpenIsContainer()
+{
+    const fs::path root = TestRoot();
+    const fs::path pakPath = root / "inner.pak";
+    WriteIdentityTestPak(pakPath, 9000, 2);
+    const std::vector<uint8_t> pakBytes = ReadWholeFile(pakPath);
+
+    const uint64_t prefix = 4096;
+    std::vector<uint8_t> image = PatternBytes(static_cast<size_t>(prefix), 50);
+    AppendBytes(image, pakBytes);
+    const fs::path container = root / "identity_container.bin";
+    WriteWholeFile(container, image);
+
+    {
+        PakReader reader;
+        reader.SetCacheOptions(TestCacheOptions(root));
+        PakOpenOptions regionOpen;
+        regionOpen.regionOffset = prefix;
+        regionOpen.regionSize = pakBytes.size();
+        assert(reader.Open(container.string(), regionOpen));
+        assert(reader.SourceNativeHandle() != -1);
+
+        PakSourceFileIdentity identity;
+        assert(reader.GetSourceFileIdentity(identity));
+        assert(identity.size == fs::file_size(container));
+        assert(identity.size == image.size());
+        assert(identity.size != pakBytes.size());
+    }
+}
+
+static void SourceFileIdentitySurvivesPathReplacement()
+{
+    const fs::path root = TestRoot();
+    const fs::path pakPath = root / "replaced.pak";
+    const fs::path replacement = root / "replacement.pak.tmp";
+    WriteIdentityTestPak(pakPath, 12000, 3);
+
+    {
+        PakReader reader;
+        reader.SetCacheOptions(TestCacheOptions(root));
+        assert(reader.Open(pakPath.string()));
+        PakSourceFileIdentity captured;
+        assert(reader.GetSourceFileIdentity(captured));
+
+        // A different archive (different size and bytes) staged next to it.
+        WriteIdentityTestPak(replacement, 30000, 4);
+
+        std::error_code ec;
+        fs::rename(replacement, pakPath, ec);
+#ifdef _WIN32
+        // The mapping's share mode refuses rename-over while it is open.
+        assert(ec);
+        PakSourceFileIdentity after;
+        assert(reader.GetSourceFileIdentity(after));
+        assert(SameFileSizeAndWriteTime(after, captured));
+
+        // Control: once the reader is closed the same rename succeeds.
+        reader.Close();
+        fs::rename(replacement, pakPath, ec);
+        assert(!ec);
+#else
+        // The path now names a new file; the reader still holds the old one.
+        // `changed` is not compared: the link count drop moves it.
+        assert(!ec);
+        PakSourceFileIdentity after;
+        assert(reader.GetSourceFileIdentity(after));
+        assert(SameFileSizeAndWriteTime(after, captured));
+        const PakSourceFileIdentity replaced = IdentityOfPath(pakPath);
+        assert(replaced.fileId != captured.fileId);
+#endif
+    }
+}
+
+static void SourceNativeHandleFollowsCloseAndMove()
+{
+    const fs::path root = TestRoot();
+    const fs::path firstPak = root / "first.pak";
+    const fs::path secondPak = root / "second.pak";
+    WriteIdentityTestPak(firstPak, 5000, 5);
+    WriteIdentityTestPak(secondPak, 7000, 6);
+
+    {
+        PakReader reader;
+        reader.SetCacheOptions(TestCacheOptions(root));
+        assert(reader.Open(firstPak.string()));
+        assert(reader.SourceNativeHandle() != -1);
+        reader.Close();
+        assert(reader.SourceNativeHandle() == -1);
+        PakSourceFileIdentity identity;
+        identity.size = 1;
+        assert(!reader.GetSourceFileIdentity(identity));
+        assert(identity == PakSourceFileIdentity{});
+    }
+
+    {
+        PakReader source;
+        source.SetCacheOptions(TestCacheOptions(root));
+        assert(source.Open(firstPak.string()));
+        const std::intptr_t handle = source.SourceNativeHandle();
+        assert(handle != -1);
+
+        PakReader moved(std::move(source));
+        assert(moved.SourceNativeHandle() == handle);
+        assert(source.SourceNativeHandle() == -1);
+        PakSourceFileIdentity identity;
+        assert(!source.GetSourceFileIdentity(identity));
+        assert(moved.GetSourceFileIdentity(identity));
+        assert(identity.fileId == IdentityOfPath(firstPak).fileId);
+    }
+
+    {
+        PakReader target;
+        target.SetCacheOptions(TestCacheOptions(root));
+        assert(target.Open(secondPak.string()));
+        assert(target.SourceNativeHandle() != -1);
+
+        PakReader source;
+        source.SetCacheOptions(TestCacheOptions(root));
+        assert(source.Open(firstPak.string()));
+        const std::intptr_t sourceHandle = source.SourceNativeHandle();
+        assert(sourceHandle != -1);
+
+        target = std::move(source);
+        assert(target.SourceNativeHandle() == sourceHandle);
+        PakSourceFileIdentity identity;
+        assert(target.GetSourceFileIdentity(identity));
+        assert(identity.fileId == IdentityOfPath(firstPak).fileId);
+    }
+}
+
+#ifndef _WIN32
+static void SourceNativeHandleIsCloseOnExec()
+{
+    const fs::path root = TestRoot();
+    const fs::path pakPath = root / "cloexec.pak";
+    WriteIdentityTestPak(pakPath, 3000, 7);
+
+    {
+        PakReader reader;
+        reader.SetCacheOptions(TestCacheOptions(root));
+        assert(reader.Open(pakPath.string()));
+        const std::intptr_t handle = reader.SourceNativeHandle();
+        assert(handle >= 0);
+        const int flags = fcntl(static_cast<int>(handle), F_GETFD);
+        assert(flags != -1);
+        assert((flags & FD_CLOEXEC) != 0);
+    }
+}
+#endif
+
+#endif // PAK_NO_MMAP
+
+// A reader serving reads through the stream fallback exposes no handle and no
+// identity. The default POSIX build has no portable way to force a mapping
+// failure; the PAK_NO_MMAP build covers that case there.
+static void SourceNativeHandleWithoutFileMapping()
+{
+#if defined(PAK_NO_MMAP)
+    const fs::path root = TestRoot();
+    const fs::path pakPath = root / "streamed.pak";
+    WriteIdentityTestPak(pakPath, 4000, 8);
+
+    {
+        PakReader reader;
+        reader.SetCacheOptions(TestCacheOptions(root));
+        assert(reader.Open(pakPath.string()));
+        assert(reader.IsOpen());
+        assert(!reader.IsMapped());
+        assert(reader.SourceNativeHandle() == -1);
+        PakSourceFileIdentity identity;
+        assert(!reader.GetSourceFileIdentity(identity));
+        assert(identity == PakSourceFileIdentity{});
+    }
+#elif defined(_WIN32)
+    const fs::path root = TestRoot();
+    const fs::path pakPath = root / "streamed.pak";
+    WriteIdentityTestPak(pakPath, 4000, 8);
+
+    // A writer handle (no truncation) makes the read-only mapping's share mode
+    // fail, so Open() falls back to the stream.
+    HANDLE writer = CreateFileW(pakPath.c_str(), GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                                nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    assert(writer != INVALID_HANDLE_VALUE);
+    {
+        PakReader reader;
+        reader.SetCacheOptions(TestCacheOptions(root));
+        assert(reader.Open(pakPath.string()));
+        assert(reader.IsOpen());
+        assert(!reader.IsMapped());
+        assert(reader.SourceNativeHandle() == -1);
+        PakSourceFileIdentity identity;
+        assert(!reader.GetSourceFileIdentity(identity));
+        assert(identity == PakSourceFileIdentity{});
+    }
+    CloseHandle(writer);
+#endif
+}
+
 int main()
 {
     Utf8FilesystemPathsRoundTrip();
@@ -3832,5 +4142,15 @@ int main()
     LoggingAndDiagnostics();
     InternalUtilitiesRobustness();
     PakSpanMoveAndLifetimeTests();
+#ifndef PAK_NO_MMAP
+    SourceFileIdentityOfMappedOpen();
+    SourceFileIdentityOfRegionOpenIsContainer();
+    SourceFileIdentitySurvivesPathReplacement();
+    SourceNativeHandleFollowsCloseAndMove();
+#ifndef _WIN32
+    SourceNativeHandleIsCloseOnExec();
+#endif
+#endif
+    SourceNativeHandleWithoutFileMapping();
     return 0;
 }

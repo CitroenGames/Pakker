@@ -1,6 +1,7 @@
 #include "PakPlatform.h"
 
 #include <cstdlib>
+#include <cstring>
 #include <iterator>
 #include <vector>
 
@@ -124,13 +125,40 @@ bool PrefetchMappedRange(const MappedFile& mf, uint64_t offset, uint64_t size)
     return PrefetchVirtualMemory(GetCurrentProcess(), 1, &range, 0) != FALSE;
 }
 
+bool GetMappedFileIdentity(const MappedFile& mf, PakSourceFileIdentity& out)
+{
+    out = {};
+    HANDLE hFile = static_cast<HANDLE>(mf.fileHandle);
+    if (!hFile || hFile == INVALID_HANDLE_VALUE) return false;
+
+    FILE_ID_INFO idInfo{};
+    FILE_BASIC_INFO basicInfo{};
+    LARGE_INTEGER fileSize{};
+    if (!GetFileInformationByHandleEx(hFile, FileIdInfo, &idInfo, static_cast<DWORD>(sizeof(idInfo))) ||
+        !GetFileInformationByHandleEx(hFile, FileBasicInfo, &basicInfo, static_cast<DWORD>(sizeof(basicInfo))) ||
+        !GetFileSizeEx(hFile, &fileSize) || fileSize.QuadPart < 0) {
+        return false;
+    }
+
+    PakSourceFileIdentity identity;
+    identity.volume = static_cast<uint64_t>(idInfo.VolumeSerialNumber);
+    static_assert(sizeof(idInfo.FileId.Identifier) == sizeof(identity.fileId),
+                  "FILE_ID_128 must fill PakSourceFileIdentity::fileId");
+    std::memcpy(identity.fileId.data(), idInfo.FileId.Identifier, identity.fileId.size());
+    identity.size = static_cast<uint64_t>(fileSize.QuadPart);
+    identity.modified = static_cast<uint64_t>(basicInfo.LastWriteTime.QuadPart);
+    identity.changed = static_cast<uint64_t>(basicInfo.ChangeTime.QuadPart);
+    out = identity;
+    return true;
+}
+
 #else // POSIX (Linux, macOS)
 
 MappedFile MapFileReadOnly(const char* path)
 {
     MappedFile mf{};
 
-    int fd = open(path, O_RDONLY);
+    int fd = open(path, O_RDONLY | O_CLOEXEC);
     if (fd < 0) return mf;
 
     struct stat st;
@@ -187,6 +215,39 @@ bool PrefetchMappedRange(const MappedFile& mf, uint64_t offset, uint64_t size)
     return madvise(address, static_cast<size_t>(adjustedSize), MADV_WILLNEED) == 0;
 }
 
+// Nanoseconds since the Unix epoch, computed signed so pre-epoch times
+// round-trip through the uint64_t storage (two's complement).
+static uint64_t TimespecToNanoseconds(const struct timespec& ts)
+{
+    const int64_t ns = static_cast<int64_t>(ts.tv_sec) * INT64_C(1000000000) +
+                       static_cast<int64_t>(ts.tv_nsec);
+    return static_cast<uint64_t>(ns);
+}
+
+bool GetMappedFileIdentity(const MappedFile& mf, PakSourceFileIdentity& out)
+{
+    out = {};
+    if (mf.fd < 0) return false;
+
+    struct stat st;
+    if (fstat(mf.fd, &st) != 0 || st.st_size < 0) return false;
+
+    PakSourceFileIdentity identity;
+    identity.volume = static_cast<uint64_t>(st.st_dev);
+    const uint64_t inode = static_cast<uint64_t>(st.st_ino);
+    std::memcpy(identity.fileId.data(), &inode, sizeof(inode));
+    identity.size = static_cast<uint64_t>(st.st_size);
+#ifdef __APPLE__
+    identity.modified = TimespecToNanoseconds(st.st_mtimespec);
+    identity.changed = TimespecToNanoseconds(st.st_ctimespec);
+#else
+    identity.modified = TimespecToNanoseconds(st.st_mtim);
+    identity.changed = TimespecToNanoseconds(st.st_ctim);
+#endif
+    out = identity;
+    return true;
+}
+
 #endif // _WIN32
 
 #ifdef _WIN32
@@ -235,6 +296,7 @@ MappedFile MapFileReadOnly(const char*) { return {}; }
 void ReleaseMappedRange(const MappedFile&, uint64_t, uint64_t) {}
 void UnmapFile(MappedFile& mf) { mf = {}; }
 bool PrefetchMappedRange(const MappedFile&, uint64_t, uint64_t) { return false; }
+bool GetMappedFileIdentity(const MappedFile&, PakSourceFileIdentity& out) { out = {}; return false; }
 
 #endif // PAK_NO_MMAP
 
@@ -282,7 +344,7 @@ bool PrefetchFileRange(const char* path, uint64_t offset, uint64_t size)
     (void)offset;
     return true;
 #elif defined(__APPLE__)
-    int fd = open(path, O_RDONLY);
+    int fd = open(path, O_RDONLY | O_CLOEXEC);
     if (fd < 0) return false;
 
     radvisory advice{};
@@ -293,7 +355,7 @@ bool PrefetchFileRange(const char* path, uint64_t offset, uint64_t size)
     return result == 0;
 #elif defined(__ANDROID__)
 #if defined(__ANDROID_API__) && __ANDROID_API__ >= 21
-    int fd = open(path, O_RDONLY);
+    int fd = open(path, O_RDONLY | O_CLOEXEC);
     if (fd < 0) return false;
 
     int result = posix_fadvise(fd, static_cast<off_t>(offset),
@@ -305,7 +367,7 @@ bool PrefetchFileRange(const char* path, uint64_t offset, uint64_t size)
     return true;
 #endif
 #elif defined(__linux__)
-    int fd = open(path, O_RDONLY);
+    int fd = open(path, O_RDONLY | O_CLOEXEC);
     if (fd < 0) return false;
 
     int result = posix_fadvise(fd, static_cast<off_t>(offset),

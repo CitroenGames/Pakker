@@ -383,6 +383,76 @@ skips `View()` (see Caching below). Callers needing an integrity guarantee
 for `View()`-eligible content should call `VerifyEntry()` once (e.g. at
 startup) rather than relying on `View()`'s pointer directly.
 
+### Identity of the mapped file
+
+A caller that must prove the bytes it reads come from a file it identified
+earlier can ask the reader for the handle it mapped, or for that file's
+identity, instead of comparing paths:
+
+```cpp
+PakCacheOptions cache = reader.GetCacheOptions();
+cache.memoryCacheEnabled = false;     // see "What it does not cover"
+cache.persistentCacheEnabled = false;
+reader.SetCacheOptions(cache);
+if (!reader.Open("assets.pak")) { /* handle the error */ }
+
+std::intptr_t handle = reader.SourceNativeHandle();
+if (handle == -1) {
+    // Not open, streaming (mapping failed), or a PAK_NO_MMAP build:
+    // no handle proof is possible, so fail closed.
+}
+
+// `expected` is the identity your code recorded for this file earlier.
+PakSourceFileIdentity identity;
+if (reader.GetSourceFileIdentity(identity) &&
+    identity.volume == expected.volume && identity.fileId == expected.fileId &&
+    identity.size == expected.size && identity.modified == expected.modified) {
+    // the reader maps the expected file, unchanged in length and write time
+}
+```
+
+- **Returns.** `SourceNativeHandle()` is the POSIX file descriptor or the
+  Windows file `HANDLE` cast to `std::intptr_t` -- never the file-mapping
+  object. It is `-1` whenever the reader has no file mapping: not open,
+  opened on the stream fallback (for example on Windows while another handle
+  holds the file open for writing), or a `PAK_NO_MMAP` build. `-1` equals
+  `INVALID_HANDLE_VALUE`, so it is the one sentinel everywhere. A caller that
+  needs the proof must treat `-1` on an open reader as a refusal.
+  `GetSourceFileIdentity()` returns `false` (and resets `identity`) in the same
+  cases and when the OS query fails.
+- **Borrowed.** Do not close the handle, change its flags, lock it, or
+  `read()`/`lseek()` through it (the file offset is shared). `dup()` clears
+  `FD_CLOEXEC` on the copy. It stays valid until the first of `Close()`, the
+  next `Open()`, moving from the reader, move-assigning another reader into
+  it, or destruction. `PakView`/`PakSpan` keep the mapping alive after
+  `Close()`, but the reader then reports `-1` and nothing is promised about
+  the handle. On POSIX the mapped descriptor is opened with `O_CLOEXEC`; the
+  stream fallback's `std::ifstream` is not guaranteed to be, but exposes no
+  handle.
+- **Region opens.** For an archive stored inside another file the handle and
+  identity are those of the whole container file; `identity.size` is the
+  container's size, never the region's.
+- **Live, not cached.** Every `GetSourceFileIdentity()` call queries the OS.
+- **Fields.** POSIX: `st_dev`, `st_ino` (first 8 bytes of `fileId`, native
+  byte order), `st_size`, and `st_mtim`/`st_ctim` as signed nanoseconds since
+  the Unix epoch stored in `uint64_t`. Windows: `FILE_ID_INFO`
+  `VolumeSerialNumber` and 128-bit `FileId`, `GetFileSizeEx`, and
+  `FILE_BASIC_INFO` `LastWriteTime`/`ChangeTime` as raw FILETIME ticks.
+  `FILE_ID_INFO` needs Windows 8+ and NTFS or ReFS; FAT, exFAT and network
+  shares may refuse the query or give unstable IDs. `changed` also moves on
+  metadata-only events (a rename over the path, attribute changes), so
+  compare `volume`, `fileId`, `size` and `modified` rather than `operator==`
+  to ask "same file, same length and write time".
+- **What it does not cover.** Only bytes read from the mapping come from the
+  identified file. The persistent decoded cache (on by default) serves bytes
+  without touching it, and the in-memory decoded cache serves bytes read from
+  this mapping once but not re-read; turn both off when every byte needs the
+  proof. Identity is not content: on POSIX a writer changing the file in place
+  keeps the same volume and file ID (and a truncation can raise `SIGBUS` on
+  mapped reads); use `verifyOnRead` or `VerifyEntry()` for content. On Windows
+  the mapping's `FILE_SHARE_READ` share mode blocks other writers and
+  delete/rename while it is open. `PakMount` does not expose handles.
+
 ### Allocation policy (optional)
 
 `PakReader` accepts a `std::shared_ptr<PakIssuedAllocationPolicy>` as its
@@ -522,6 +592,8 @@ void AssetStreamWorker(PakReader& reader, AssetQueue& queue) {
 | `Close()` | Unmap file, close handle, free cached data |
 | `IsOpen()` | Check if a PAK is currently open |
 | `IsMapped()` | Check if memory-mapped I/O is active |
+| `SourceNativeHandle()` | Borrowed OS handle of the mapped file (POSIX descriptor, Windows file `HANDLE` as `std::intptr_t`); `-1` when the reader has no file mapping. See "Identity of the mapped file" |
+| `GetSourceFileIdentity(identity)` | Live identity (volume, file ID, size, write and change time) of the mapped file, read from its handle on every call; `false` whenever `SourceNativeHandle()` is `-1` |
 | `Find(name)` | O(1) lookup, returns `PakFileHandle`; confirms the match against the stored name |
 | `FindByHash(pathHash)` | O(1) lookup by a precomputed `PakPathHash()`; skips path hashing and name comparison entirely |
 | `Resolve(names, handles)` | Batch lookup for engine asset registration |

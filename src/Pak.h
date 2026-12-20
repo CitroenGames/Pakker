@@ -684,6 +684,9 @@ private:
 //   - Moving a PakReader acquires exclusive locks on the involved instances.
 //     Do not move a PakReader while other threads are reading from it.
 //   - PakReader is non-copyable, movable.
+//   - SourceNativeHandle() and GetSourceFileIdentity() follow the same rules
+//     as IsMapped(): lock-free, safe concurrently with reads, and racing
+//     them against Close()/Open() is the caller's race.
 //
 // Memory-mapped I/O:
 //   When available (the default), reads are served from memory-mapped pages.
@@ -824,6 +827,52 @@ public:
 
     // Query whether memory-mapped I/O is active
     bool IsMapped() const;
+
+    // The open OS handle of the file the reader mapped: the file descriptor on
+    // POSIX, the file HANDLE (cast to std::intptr_t) on Windows. It is never
+    // the file-mapping object handle. For a region open (a pak stored inside a
+    // larger container file) it is the handle of the whole container file.
+    //
+    // Returns -1 whenever the reader has no file mapping: not open, opened on
+    // the stream fallback (mapping failed, for example on Windows while
+    // another handle holds the file open for writing), or a PAK_NO_MMAP
+    // build. -1 equals INVALID_HANDLE_VALUE on Windows, so it is the one
+    // sentinel on every platform. -1 on an open reader means the reader is
+    // streaming and no handle proof is possible; a caller that needs the
+    // proof must fail closed.
+    //
+    // The handle is borrowed. Do not close it, change its flags, lock it, or
+    // read()/lseek() through it (the file offset is shared by every user of
+    // the descriptor). dup() of it clears FD_CLOEXEC on the copy. It is valid
+    // until the first of: Close(), the next Open(), moving from this reader,
+    // move-assigning another reader into this one, or destruction. PakView
+    // and PakSpan values keep the mapping alive after Close(), but the reader
+    // then reports -1 and nothing is promised about the handle.
+    //
+    // On POSIX the mapped descriptor is opened with O_CLOEXEC. The stream
+    // fallback's std::ifstream is not guaranteed to be close-on-exec, but no
+    // handle is exposed for it.
+    //
+    // What the handle covers: only bytes read from the mapping. Bytes served
+    // from the persistent decoded cache (PakCacheOptions, on by default) never
+    // touch the mapped file, and the in-memory decoded cache serves bytes that
+    // were read from this mapping once but are not re-read. A caller that
+    // needs every byte to come from the identified file turns both caches
+    // off. The handle names a file, not its content: on POSIX a writer that
+    // changes the file in place keeps the same file (and a truncation can
+    // raise SIGBUS on mapped reads); use PakOpenOptions::verifyOnRead or
+    // VerifyEntry() for content. On Windows the mapping's FILE_SHARE_READ
+    // share mode blocks other writers and delete/rename while it is open.
+    std::intptr_t SourceNativeHandle() const noexcept;
+
+    // Reads the live identity of the file behind SourceNativeHandle() (see
+    // PakSourceFileIdentity for the per-platform meaning of each field). Read
+    // from the OS on every call, never cached. Returns false, with `out`
+    // reset to {}, whenever SourceNativeHandle() would return -1 or the OS
+    // query fails (FILE_ID_INFO needs Windows 8+ and NTFS/ReFS). The same
+    // lifetime and coverage rules as SourceNativeHandle() apply; the size is
+    // that of the whole container file for a region open.
+    bool GetSourceFileIdentity(PakSourceFileIdentity& out) const;
 
     // Runtime decoded cache control. Caching is enabled by default with
     // conservative budgets; View() remains mmap-only and does not return cache
