@@ -843,11 +843,18 @@ public:
     //
     // The handle is borrowed. Do not close it, change its flags, lock it, or
     // read()/lseek() through it (the file offset is shared by every user of
-    // the descriptor). dup() of it clears FD_CLOEXEC on the copy. It is valid
-    // until the first of: Close(), the next Open(), moving from this reader,
-    // move-assigning another reader into this one, or destruction. PakView
-    // and PakSpan values keep the mapping alive after Close(), but the reader
-    // then reports -1 and nothing is promised about the handle.
+    // the descriptor). On POSIX, positioned reads (pread()) are allowed: they
+    // neither use nor move the shared offset. On Windows, do not ReadFile()
+    // through it, not even with an OVERLAPPED offset (the handle is
+    // synchronous, so the read moves its file pointer); open a second handle
+    // with ReOpenFile() instead, read-only and with a share mode that includes
+    // FILE_SHARE_READ. That handle has its own file pointer and belongs to the
+    // caller, who closes it; the lifetime rules below do not apply to it.
+    // dup() of the POSIX descriptor clears FD_CLOEXEC on the copy. The handle
+    // is valid until the first of: Close(), the next Open(), moving from this
+    // reader, move-assigning another reader into this one, or destruction.
+    // PakView and PakSpan values keep the mapping alive after Close(), but the
+    // reader then reports -1 and nothing is promised about the handle.
     //
     // On POSIX the mapped descriptor is opened with O_CLOEXEC. The stream
     // fallback's std::ifstream is not guaranteed to be close-on-exec, but no
