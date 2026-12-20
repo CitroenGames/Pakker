@@ -104,10 +104,10 @@ The platform layer is intentionally narrow. `PakPlatform` owns file mapping,
 unmapping, prefetch hints, and cache-directory discovery. Keep OS-specific code
 there unless the public API truly needs to know about it.
 
-### Large-game reference: MW2019 XPAK
+### Large-game reference: a shipped pack format
 
-The MW2019 XPAK implementation is a useful scale reference, while its I/O
-model is different enough that features should be translated rather than
+A pack format from a large shipped game is a useful scale reference, while its
+I/O model is different enough that features should be translated rather than
 copied mechanically:
 
 - Loaded pack files are identified by name and reference-counted. Re-adding a
@@ -119,32 +119,34 @@ copied mechanically:
   hashes, fixed-size records, `FindByHash()`, and `loadNames=false`. The
   `PakMount::Mount(path, options)` overload makes that mode directly usable
   across a layered install.
-- XPAK streams its index through two 96 KiB, 4 KiB-aligned buffers because it
-  uses explicit asynchronous file requests. Pakker memory-maps the archive and
-  lets the OS page index/data on demand, while `ReadBatch()` coalesces prefetch
-  ranges. Duplicating XPAK's private index buffers would add memory and copying
-  without preserving its storage model.
-- XPAK/fastfile loading opens a pack once and hands the same loader, read-ahead
-  already in flight, from header validation to the real load. `Open()` does the
-  equivalent for a mapping: it maps first and parses the header, record table
-  and name blob in place, with one prefetch hint covering the whole metadata
-  region. There is no metadata stream, no bulk copy, and no close-and-reopen.
-  With names resident, `PakFileInfo::filename` views point into the mapping.
-  The record pages, and the name pages when `loadNames=false`, are then
-  released from the working set, since nothing reads them again.
-- XPAK queues a decompression job on the worker pool for each finished 1 MB
-  read and decodes block by block into final destinations. Pakker's chunked
-  entries have the same independent-block property, so a large chunked read
-  splits its blocks across worker threads that write straight into the caller's
-  buffer (`PakOpenOptions::decodeThreads`, at least 1 MiB of output per
-  worker). On large tables, `Open()` validation is split across threads the
-  same way.
+- That format streams its index through two 96 KiB, 4 KiB-aligned buffers
+  because it uses explicit asynchronous file requests. Pakker memory-maps the
+  archive and lets the OS page index/data on demand, while `ReadBatch()`
+  coalesces prefetch ranges. Duplicating its private index buffers would add
+  memory and copying without preserving its storage model.
+- The reference format's loader opens a pack once and hands the same loader,
+  read-ahead already in flight, from header validation to the real load.
+  `Open()` does the equivalent for a mapping: it maps first and parses the
+  header, record table and name blob in place, with one prefetch hint covering
+  the whole metadata region. There is no metadata stream, no bulk copy, and no
+  close-and-reopen. With names resident, `PakFileInfo::filename` views point
+  into the mapping. The record pages, and the name pages when
+  `loadNames=false`, are then released from the working set, since nothing
+  reads them again.
+- The reference format queues a decompression job on the worker pool for each
+  finished 1 MB read and decodes block by block into final destinations.
+  Pakker's chunked entries have the same independent-block property, so a
+  large chunked read splits its blocks across worker threads that write
+  straight into the caller's buffer (`PakOpenOptions::decodeThreads`, at least
+  1 MiB of output per worker). On large tables, `Open()` validation is split
+  across threads the same way.
 - Decoders keep per-thread state rather than rebuilding it per request. Zstd
   decodes reuse one thread-local `ZSTD_DCtx`; a fresh context per call cost
   more than decoding a 4 KiB entry.
-- XPAK supports list-driven multivolume packs. Pakker's independent archive
-  layers cover patch/DLC composition; a manifest API remains a useful future
-  convenience if projects need one logical mount operation for many volumes.
+- The reference format supports list-driven multivolume packs. Pakker's
+  independent archive layers cover patch/DLC composition; a manifest API
+  remains a useful future convenience if projects need one logical mount
+  operation for many volumes.
 
 ## Archive Format
 
